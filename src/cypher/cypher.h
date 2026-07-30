@@ -14,6 +14,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <foundation/constants.h>
 #include <store/store.h>
 
 /* ── Token types ────────────────────────────────────────────────── */
@@ -263,14 +264,19 @@ typedef struct {
 } cbm_return_item_t;
 
 typedef struct {
+    const char *expression; /* projected name, variable.property, or aggregate */
+    const char *direction;  /* "ASC" or "DESC"; NULL means ascending */
+} cbm_order_item_t;
+
+typedef struct {
     cbm_return_item_t *items;
     int count;
     bool distinct;
-    bool star;             /* RETURN * */
-    const char *order_by;  /* "variable.property" or "COUNT(var)" or alias */
-    const char *order_dir; /* "ASC" or "DESC", NULL = default */
-    int skip;              /* SKIP N, 0 = none */
-    int limit;             /* 0 = default */
+    bool star; /* RETURN * */
+    cbm_order_item_t *order_items;
+    int order_count;
+    int skip;  /* SKIP N, 0 = none */
+    int limit; /* -1 = no LIMIT clause; 0 = explicit LIMIT 0 */
 } cbm_return_clause_t;
 
 /* Full query AST */
@@ -282,6 +288,7 @@ struct cbm_query {
     cbm_where_clause_t *where;           /* NULL if no WHERE */
     cbm_return_clause_t *with_clause;    /* WITH clause (NULL if none) */
     cbm_where_clause_t *post_with_where; /* WHERE after WITH */
+    cbm_query_t *next_stage;             /* MATCH stage consuming WITH output */
     cbm_return_clause_t *ret;            /* NULL if no RETURN */
     cbm_query_t *union_next;             /* next query in UNION chain (NULL if none) */
     bool union_all;                      /* true = UNION ALL, false = UNION */
@@ -313,6 +320,8 @@ typedef struct {
     /* rows[row_idx][col_idx] = string value */
     const char ***rows;
     int row_count;
+    /* True when max_output_rows returned a complete result prefix. */
+    bool truncated;
     /* Non-NULL when the query was rejected (e.g. result too large) */
     char *error;
     /* Non-NULL advisory (caller-visible, not an error): e.g. a variable-
@@ -321,12 +330,39 @@ typedef struct {
     char *warning;
 } cbm_cypher_result_t;
 
+typedef struct {
+    /* Final result rows. Zero selects CBM_DEFAULT_QUERY_MAX_ROWS. */
+    int max_output_rows;
+    /* Intermediate bindings/candidates. Zero selects the default; the
+     * effective value is never lower than max_output_rows. */
+    int max_working_rows;
+} cbm_cypher_limits_t;
+
+/* Execute with separate output-shaping and intermediate resource limits.
+ * Values outside their documented 0..CBM_MAX_QUERY_* ranges return an error
+ * without partial results. */
+int cbm_cypher_execute_with_limits(cbm_store_t *store, const char *query, const char *project,
+                                   const cbm_cypher_limits_t *limits, cbm_cypher_result_t *out);
+
 /* Execute a Cypher query against a store.
- * max_rows: limit on output rows (0 = use virtual ceiling of 100k).
+ * max_rows: limit on output rows (0 = CBM_DEFAULT_QUERY_MAX_ROWS).
  * project: project name filter (NULL = all projects).
  * Returns -1 on error (check out->error for message). */
 int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *project, int max_rows,
                        cbm_cypher_result_t *out);
+
+/* Execute with the active overlay read view when the query shape is supported.
+ * Single-node degree properties, EXISTS predicates, and fixed one-hop
+ * relationship patterns use active overlay edges. Variable-length relationship
+ * queries use active overlay traversal; id() still falls back to canonical rows.
+ * used_active_nodes is set true only when active node scans were used. */
+int cbm_cypher_execute_active_nodes(cbm_store_t *store, const char *query, const char *project,
+                                    int max_rows, cbm_cypher_result_t *out,
+                                    bool *used_active_nodes);
+int cbm_cypher_execute_active_nodes_with_limits(cbm_store_t *store, const char *query,
+                                                const char *project,
+                                                const cbm_cypher_limits_t *limits,
+                                                cbm_cypher_result_t *out, bool *used_active_nodes);
 
 /* Free a query result. */
 void cbm_cypher_result_free(cbm_cypher_result_t *r);
@@ -341,5 +377,9 @@ void cbm_query_free(cbm_query_t *q);
  * subsequent queries on the calling thread. 0 = trip on the first hot-loop
  * check; a negative value restores the default budget. */
 void cbm_cypher_test_set_deadline_ms(int64_t budget_ms);
+/* Test-only logical work counter for aggregate group lookup. Tracking is
+ * dormant until reset, so production queries do not retain per-query data. */
+void cbm_cypher_test_reset_group_lookup_probes(void);
+uint64_t cbm_cypher_test_group_lookup_probes(void);
 
 #endif /* CBM_CYPHER_H */

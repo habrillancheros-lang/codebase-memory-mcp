@@ -29,6 +29,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/hash_table.h"
 #include "foundation/dyn_array.h"
 #include "foundation/platform.h"
+#include "foundation/str_util.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -108,34 +109,11 @@ static const char *simple_name(const char *qn) {
     return seg;
 }
 
-/* Extract everything before the last dot. Returns heap-allocated string. */
-
-/* Count common dot-separated prefix segments. */
-static int common_prefix_len(const char *a, const char *b) {
-    if (!a || !b) {
-        return 0;
-    }
-    int count = 0;
-    while (*a && *b) {
-        /* Find next segment in each */
-        const char *adot = strchr(a, '.');
-        const char *bdot = strchr(b, '.');
-        size_t alen = adot ? (size_t)(adot - a) : strlen(a);
-        size_t blen = bdot ? (size_t)(bdot - b) : strlen(b);
-        if (alen != blen || memcmp(a, b, alen) != 0) {
-            break;
-        }
-        count++;
-        a += alen + (adot ? SKIP_ONE : 0);
-        b += blen + (bdot ? SKIP_ONE : 0);
-        if (!adot || !bdot) {
-            break;
-        }
-    }
-    return count;
+static bool callee_has_qualified_separator(const char *callee_name) {
+    return callee_name && (strchr(callee_name, '.') != NULL || strstr(callee_name, "::") != NULL);
 }
 
-enum { REG_TEST_PENALTY = 1000 };
+/* Extract everything before the last dot. Returns heap-allocated string. */
 
 /* Check if a qualified name looks like a test/mock path. */
 static bool is_test_qn(const char *qn) {
@@ -155,20 +133,23 @@ static bool is_test_qn(const char *qn) {
 static int candidate_score(const char *candidate_qn, const char *module_qn) {
     int score = 0;
     if (!is_test_qn(candidate_qn)) {
-        score += REG_TEST_PENALTY;
+        score += CBM_RESOLUTION_NON_TEST_BONUS;
     }
-    score += common_prefix_len(candidate_qn, module_qn);
+    score += cbm_str_common_dot_prefix_len(candidate_qn, module_qn);
     return score;
 }
 
-/* Pick candidate with highest composite score (test-deprioritization + namespace proximity). */
+/* Pick candidate with highest composite score. Equal-score ties are resolved
+ * lexically so resolver output does not depend on registry insertion order
+ * (full index traversal vs incremental store seeding can differ). */
 static const char *best_by_import_distance(const char **candidates, int count,
                                            const char *module_qn) {
     const char *best = NULL;
     int best_score = CBM_NOT_FOUND;
     for (int i = 0; i < count; i++) {
         int score = candidate_score(candidates[i], module_qn);
-        if (score > best_score) {
+        if (score > best_score ||
+            (score == best_score && best && strcmp(candidates[i], best) < 0)) {
             best_score = score;
             best = candidates[i];
         }
@@ -421,38 +402,74 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
     if (!strategy || !strategy[0]) {
         return false;
     }
-    if (strcmp(strategy, "same_module") == 0 || strcmp(strategy, "import_map") == 0 ||
-        strcmp(strategy, "import_map_suffix") == 0) {
+    if (!cbm_registry_strategy_is_weak_short_name(strategy)) {
         return false; /* high-confidence import/same-module match — keep the genuine edge */
     }
     return true; /* weak short-name match (suffix_match / unique_name / …) → drop */
 }
 
-/* TS/JS analogue of the Perl guard above (#592/#606 direction; precedent #477).
- * A member call `x.foo()` reaches the weak textual cascade ONLY when the TS-LSP
- * could not resolve the receiver type — type-resolved calls win via lsp_*
- * strategies before the registry runs. Binding such a call to a project symbol
- * by a weak short-name strategy fabricates a CALLS edge (`re.test()` ->
- * SalesforceRestClient.test, `date.toISOString()` -> any project toISOString).
+bool cbm_registry_strategy_is_weak_short_name(const char *strategy) {
+    if (!strategy || !strategy[0]) {
+        return false;
+    }
+    if (strcmp(strategy, "same_module") == 0 || cbm_registry_strategy_is_import_map(strategy) ||
+        strcmp(strategy, "import_map_suffix") == 0) {
+        return false;
+    }
+    return true;
+}
+
+bool cbm_registry_strategy_is_import_map(const char *strategy) {
+    return strategy && strcmp(strategy, "import_map") == 0;
+}
+
+/* Type-aware analogue of the Perl guard above (#592/#606 direction; precedent
+ * #477). A member call `x.foo()` reaches the weak textual cascade only when the
+ * language-specific LSP could not resolve its receiver. TS/JS/TSX reject every
+ * such weak match, preserving the established guard. Rust rejects an ambiguous
+ * name-only match but retains a sole project-wide candidate and the existing
+ * receiver-assisted field hint: the Rust cross-file LSP still misses valid
+ * typed calls in manifest-free source sets, and deleting those edges regresses
+ * the method/trait/field probe contract. Rust `macro!()` syntax is separate:
+ * the extractor records it explicitly, so a weak textual match to an ordinary
+ * Function/Method is always a category error (`matches!` != Method.matches).
+ *
  * Drop ONLY the weak strategies; keep import/same-module/qualified-tail matches
  * and every lsp_* strategy. Uses an EXPLICIT drop-list (not keep-list +
  * default-drop) because the parallel resolver runs lsp_* strategies through the
- * same guard variable — a default-drop would silently kill lsp_ts_method. Pure
- * + side-effect-free so the contract is unit-testable without a full pipeline. */
-bool cbm_tsjs_suppress_weak_method_match(bool is_tsjs, bool is_method, const char *strategy) {
-    if (!is_tsjs || !is_method || !strategy || !strategy[0]) {
+ * same guard variable — a default-drop would silently kill lsp_ts_method or
+ * lsp_method_dispatch. Pure and side-effect-free so the contract is unit-testable
+ * without a full pipeline. */
+bool cbm_suppress_weak_call_match(CBMLanguage language, bool is_member, bool is_macro_invocation,
+                                  int candidate_count, const char *strategy) {
+    if (!strategy || !strategy[0]) {
         return false;
     }
-    /* Weak short-name strategies that actually reach the call-resolution guards:
-     * the registry's suffix_match / unique_name and the parallel field_type_hint.
+    bool weak_strategy = strcmp(strategy, "suffix_match") == 0 ||
+                         strcmp(strategy, "unique_name") == 0 ||
+                         strcmp(strategy, "field_type_hint") == 0 || strcmp(strategy, "fuzzy") == 0;
+    if (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+        language == CBM_LANG_TSX) {
+        return is_member && weak_strategy;
+    }
+    if (language == CBM_LANG_RUST && is_macro_invocation) {
+        return weak_strategy;
+    }
+    if (language != CBM_LANG_RUST || !is_member || candidate_count <= SKIP_ONE) {
+        return false;
+    }
+    /* Weak strategies that actually reach the call-resolution guards:
+     * the registry's suffix_match / unique_name and field_type_hint. The latter
+     * capitalizes a receiver variable name and is not proof of its declared type.
      * "fuzzy" is listed as defensive insurance only — cbm_registry_fuzzy_resolve
      * is not wired into the sequential/parallel resolvers today, so it never
      * reaches this helper, but naming it keeps a future wiring from silently
-     * reintroducing the noise. Everything else — same_module / import_map /
-     * import_map_suffix / qualified_suffix / callee_suffix / service_pattern /
-     * lsp_* — is a receiver- or import-aware match and is KEPT. */
+     * reintroducing the noise. Rust retains field_type_hint because it is the
+     * current receiver-assisted fallback for cross-file trait dispatch. Everything
+     * else — same_module / import_map / import_map_suffix / qualified_suffix /
+     * callee_suffix / service_pattern / lsp_* — is receiver- or import-aware. */
     return strcmp(strategy, "suffix_match") == 0 || strcmp(strategy, "unique_name") == 0 ||
-           strcmp(strategy, "field_type_hint") == 0 || strcmp(strategy, "fuzzy") == 0;
+           strcmp(strategy, "fuzzy") == 0;
 }
 
 /* ── Lifecycle ──────────────────────────────────────────────────── */
@@ -503,7 +520,6 @@ void cbm_registry_free(cbm_registry_t *r) {
 
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
                       const char *label) {
-    (void)name;
     if (!r || !qualified_name || !label) {
         return;
     }
@@ -538,7 +554,11 @@ void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified
 
     /* Index by simple name.
      * No array dedup needed: exact-map check above guarantees uniqueness. */
-    const char *simple = simple_name(qualified_name);
+    /* `qualified_name` can carry an identity-only suffix (for example the
+     * predicate on mutually exclusive Rust cfg definitions).  Calls still use
+     * the source-level symbol name, so prefer the caller-supplied name for the
+     * lookup index and retain the QN tail only as a defensive fallback. */
+    const char *simple = name && name[0] ? name : simple_name(qualified_name);
     qn_array_t *arr = cbm_ht_get(r->by_name, simple);
     if (!arr) {
         arr = calloc(CBM_ALLOC_ONE, sizeof(qn_array_t));
@@ -694,7 +714,8 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
 
 /* Strategy 4: multiple candidates with import filtering. */
 static cbm_resolution_t resolve_multi_with_imports(const qn_array_t *arr, const char *module_qn,
-                                                   const char **import_vals, int import_count) {
+                                                   const char **import_vals, int import_count,
+                                                   bool callee_qualified) {
     const char *filtered[CBM_SZ_256];
     int fcount = 0;
     for (int i = 0; i < arr->count && fcount < CBM_SZ_256; i++) {
@@ -713,7 +734,10 @@ static cbm_resolution_t resolve_multi_with_imports(const qn_array_t *arr, const 
             return (cbm_resolution_t){best, "suffix_match", conf, fcount};
         }
     }
-    /* No import-reachable — use all candidates with penalty */
+    if (callee_qualified) {
+        return empty_result();
+    }
+    /* No import-reachable for a bare callee — use all candidates with penalty. */
     const char *best = best_by_import_distance((const char **)arr->items, arr->count, module_qn);
     if (best) {
         double conf = candidate_count_penalty(CONF_SUFFIX_MATCH * REG_HALF_PENALTY, arr->count);
@@ -753,7 +777,7 @@ static const char *qualified_suffix_match(const qn_array_t *arr, const char *cal
     dotted[w] = '\0';
     /* Must be qualified (contain a '.') — a bare name matches every candidate
      * and carries no disambiguating signal. */
-    if (!strchr(dotted, '.')) {
+    if (!callee_has_qualified_separator(dotted)) {
         return NULL;
     }
     const char *match = NULL;
@@ -814,7 +838,8 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
 
     /* Strategy 4: multiple candidates */
     if (import_vals && import_count > 0) {
-        return resolve_multi_with_imports(arr, module_qn, import_vals, import_count);
+        return resolve_multi_with_imports(arr, module_qn, import_vals, import_count,
+                                          callee_has_qualified_separator(callee_name));
     }
     const char *best = best_by_import_distance((const char **)arr->items, arr->count, module_qn);
     if (best) {

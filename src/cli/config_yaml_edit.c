@@ -500,6 +500,30 @@ static int yaml_lock_acquire(const char *path, yaml_config_lock_t *lock) {
     return 0;
 }
 
+int cbm_yaml_remove_lock_sidecar(const char *file_path) {
+    char *lock_path = NULL;
+    if (yaml_build_lock_path(file_path, &lock_path) != 0) {
+        return YAML_ERROR;
+    }
+#ifdef _WIN32
+    /* Windows locks are delete-on-close directories; nothing persists. */
+    free(lock_path);
+    return 0;
+#else
+    struct stat state;
+    int result = 0;
+    if (lstat(lock_path, &state) != 0) {
+        result = 0; /* already absent */
+    } else if (!yaml_lock_file_state_is_safe(&state)) {
+        result = YAML_ERROR; /* symlink or foreign file: preserve it */
+    } else if (unlink(lock_path) != 0) {
+        result = YAML_ERROR;
+    }
+    free(lock_path);
+    return result;
+#endif
+}
+
 static int yaml_lock_release(yaml_config_lock_t *lock) {
     int result = YAML_ERROR;
 #ifdef _WIN32
@@ -836,7 +860,7 @@ static int yaml_replace_file(const char *temp_path, const char *path, bool desti
         }
         return yaml_sync_parent_directory(path);
     }
-    if (rename(temp_path, path) != 0) {
+    if (cbm_replace_file(temp_path, path) != 0) {
         return YAML_ERROR;
     }
     return yaml_sync_parent_directory(path);
@@ -2371,7 +2395,11 @@ static int yaml_sequence_line_has_unsupported(const yaml_doc_t *doc, const yaml_
         if (value == '#' && (i == start || doc->data[i - YAML_UNIT] == ' ')) {
             break;
         }
-        if (value == '[' || value == ']' || value == '|' || value == '>') {
+        /* Flow sequences do not alter indentation or mapping boundaries, so
+         * unrelated settings such as Hermes' `plugins.enabled: []` are safe
+         * to preserve while editing hooks.pre_llm_call. Block scalars can
+         * absorb later lines, so they remain unsupported and fail closed. */
+        if (value == '|' || value == '>') {
             return YAML_MATCH;
         }
     }

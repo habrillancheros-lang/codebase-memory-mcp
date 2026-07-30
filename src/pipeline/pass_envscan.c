@@ -23,6 +23,7 @@ enum {
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "foundation/log.h"
+#include "foundation/str_util.h"
 
 #include <ctype.h>
 #include "foundation/compat_fs.h"
@@ -80,6 +81,22 @@ static void compile_patterns(void) {
                 CBM_REG_EXTENDED);
 
     patterns_compiled = SKIP_ONE;
+}
+
+/* Free all compiled regex patterns. Safe to call even if never compiled.
+ * Call this in test teardown or at process exit to suppress leak reports. */
+void cbm_envscan_free_patterns(void) {
+    if (!patterns_compiled)
+        return;
+    cbm_regfree(&dockerfile_re);
+    cbm_regfree(&yaml_kv_re);
+    cbm_regfree(&yaml_setenv_re);
+    cbm_regfree(&terraform_re);
+    cbm_regfree(&shell_re);
+    cbm_regfree(&envfile_re);
+    cbm_regfree(&toml_re);
+    cbm_regfree(&properties_re);
+    patterns_compiled = 0;
 }
 
 #undef W
@@ -272,8 +289,7 @@ static int scan_terraform_line(const char *line, char *key, size_t ksz, char *va
     if (vlen <= 0 || vlen >= (int)vsz) {
         return 0;
     }
-    strncpy(key, "_tf_default", ksz - SKIP_ONE);
-    key[ksz - SKIP_ONE] = '\0';
+    cbm_str_copy(key, ksz, "_tf_default");
     memcpy(val, line + m[ENV_GRP_2].rm_so, vlen);
     val[vlen] = '\0';
     return SKIP_ONE;
@@ -494,12 +510,9 @@ static int scan_env_file(const char *full_path, const char *rel, file_type_t ft,
             continue;
         }
 
-        strncpy(out[count].key, key, sizeof(out[count].key) - 1);
-        out[count].key[sizeof(out[count].key) - SKIP_ONE] = '\0';
-        strncpy(out[count].value, value, sizeof(out[count].value) - 1);
-        out[count].value[sizeof(out[count].value) - SKIP_ONE] = '\0';
-        strncpy(out[count].file_path, rel, sizeof(out[count].file_path) - 1);
-        out[count].file_path[sizeof(out[count].file_path) - SKIP_ONE] = '\0';
+        cbm_str_copy(out[count].key, sizeof(out[count].key), key);
+        cbm_str_copy(out[count].value, sizeof(out[count].value), value);
+        cbm_str_copy(out[count].file_path, sizeof(out[count].file_path), rel);
         count++;
     }
     (void)fclose(f);
@@ -528,8 +541,11 @@ static int process_env_entry(cbm_dirent_t *ent, const char *dir_path, const char
     }
     if (S_ISDIR(st.st_mode)) {
         if (is_ignored_dir(ent->name) ||
-            cbm_pipeline_relpath_is_excluded(rel, excluded_dirs, excluded_count) ||
-            *stack_top >= CBM_SZ_256) {
+            cbm_pipeline_relpath_is_excluded(rel, excluded_dirs, excluded_count)) {
+            return 0;
+        }
+        if (*stack_top >= CBM_SZ_256) {
+            cbm_log_warn("envscan.directory_budget_exhausted", "path", full_path);
             return 0;
         }
         if (!envscan_within_root(full_path, canonical_root)) {

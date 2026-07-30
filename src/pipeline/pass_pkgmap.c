@@ -1253,20 +1253,53 @@ static const char *import_candidate_symbol(const char *module_path, char *out, s
     return out;
 }
 
-/* True for node labels that represent an importable definition (so a symbol-name
- * fallback does not link to, e.g., a Variable or Field). */
+/* Restrict fallback resolution to importable definitions. Strategy 1 may
+ * intentionally resolve a directory-module import to a Folder, but shortened
+ * or sibling fallback paths must not create phantom Folder/Variable edges
+ * for a path the source import never named (#767). */
 static bool import_targetable_label(const char *label) {
     if (!label) {
         return false;
     }
-    static const char *ok[] = {"Class", "Interface", "Function", "Method", "Module", "Struct",
-                               "Enum",  "Trait",     "Type",     "File",   NULL};
-    for (const char **l = ok; *l; l++) {
-        if (strcmp(*l, label) == 0) {
+    static const char *const targetable_labels[] = {
+        "Class", "Interface", "Function", "Method", "Module", "Struct",
+        "Enum",  "Trait",     "Type",     "File",   NULL,
+    };
+    for (const char *const *candidate = targetable_labels; *candidate; candidate++) {
+        if (strcmp(*candidate, label) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static int import_target_score(const cbm_gbuf_node_t *target, const char *context_qn) {
+    if (!target || !target->qualified_name) {
+        return CBM_NOT_FOUND;
+    }
+    int score = cbm_str_common_dot_prefix_len(target->qualified_name, context_qn);
+    if (!cbm_is_test_path(target->file_path)) {
+        score += CBM_RESOLUTION_NON_TEST_BONUS;
+    }
+    return score;
+}
+
+static bool import_target_better(const cbm_gbuf_node_t *candidate, const cbm_gbuf_node_t *current,
+                                 const char *context_qn) {
+    if (!candidate) {
+        return false;
+    }
+    if (!current) {
+        return true;
+    }
+    int candidate_score = import_target_score(candidate, context_qn);
+    int current_score = import_target_score(current, context_qn);
+    if (candidate_score != current_score) {
+        return candidate_score > current_score;
+    }
+    const char *candidate_qn = candidate->qualified_name ? candidate->qualified_name : "";
+    const char *current_qn = current->qualified_name ? current->qualified_name : "";
+    return strcmp(candidate_qn, current_qn) < 0;
 }
 
 static const char *path_leaf(const char *path) {
@@ -1283,9 +1316,11 @@ static bool is_header_include(const char *path) {
     if (!path || !path[0]) {
         return false;
     }
-    static const char *header_exts[] = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", NULL};
-    for (const char **ext = header_exts; *ext; ext++) {
-        size_t path_len = strlen(path);
+    static const char *const header_exts[] = {
+        ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", NULL,
+    };
+    size_t path_len = strlen(path);
+    for (const char *const *ext = header_exts; *ext; ext++) {
         size_t ext_len = strlen(*ext);
         if (path_len > ext_len && strcmp(path + path_len - ext_len, *ext) == 0) {
             return true;
@@ -1298,10 +1333,11 @@ static bool is_c_family_source(const char *source_rel) {
     if (!source_rel || !source_rel[0]) {
         return false;
     }
-    static const char *exts[] = {".c", ".cc", ".cpp", ".cxx", ".c++",
-                                 ".h", ".hh", ".hpp", ".hxx", NULL};
-    for (const char **ext = exts; *ext; ext++) {
-        size_t path_len = strlen(source_rel);
+    static const char *const exts[] = {
+        ".c", ".cc", ".cpp", ".cxx", ".c++", ".h", ".hh", ".hpp", ".hxx", NULL,
+    };
+    size_t path_len = strlen(source_rel);
+    for (const char *const *ext = exts; *ext; ext++) {
         size_t ext_len = strlen(*ext);
         if (path_len > ext_len && strcmp(source_rel + path_len - ext_len, *ext) == 0) {
             return true;
@@ -1316,7 +1352,6 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
     if (!ctx || !file_path || !file_path[0]) {
         return NULL;
     }
-
     const char *leaf = path_leaf(file_path);
     if (!leaf || !leaf[0]) {
         return NULL;
@@ -1329,44 +1364,33 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
         *last_dot = '\0';
     }
 
-    const char *names[2] = {stem[0] ? stem : NULL, leaf};
+    const char *names[] = {stem[0] ? stem : NULL, leaf};
     const cbm_gbuf_node_t *best = NULL;
-    for (int ni = 0; ni < 2; ni++) {
-        const char *name = names[ni];
-        if (!name || !name[0]) {
+    for (size_t ni = 0; ni < sizeof(names) / sizeof(names[0]); ni++) {
+        if (!names[ni] || !names[ni][0]) {
             continue;
         }
-
         const cbm_gbuf_node_t **hits = NULL;
         int hit_count = 0;
-        if (cbm_gbuf_find_by_name(ctx->gbuf, name, &hits, &hit_count) != 0 || !hits) {
+        if (cbm_gbuf_find_by_name(ctx->gbuf, names[ni], &hits, &hit_count) != 0 || !hits) {
             continue;
         }
-
         for (int i = 0; i < hit_count; i++) {
-            const cbm_gbuf_node_t *cand = hits[i];
-            if (!cand || !cand->file_path) {
+            const cbm_gbuf_node_t *candidate = hits[i];
+            if (!candidate || !candidate->file_path ||
+                !ends_with(candidate->file_path, file_path) ||
+                !import_targetable_label(candidate->label)) {
                 continue;
             }
-
-            /* Tie-breaker: Ensure the candidate's actual file_path ends with the
-             * specific include path requested (e.g., 'a/util.h' instead of just 'util.h'). */
-            if (!ends_with(cand->file_path, file_path)) {
+            if (source_file_qn && candidate->qualified_name &&
+                strcmp(candidate->qualified_name, source_file_qn) == 0) {
                 continue;
             }
-
-            if (!cand->label || !import_targetable_label(cand->label)) {
-                continue;
-            }
-            if (source_file_qn && cand->qualified_name &&
-                strcmp(cand->qualified_name, source_file_qn) == 0) {
-                continue;
-            }
-            if (strcmp(cand->label, "File") == 0) {
-                return cand;
+            if (strcmp(candidate->label, "File") == 0) {
+                return candidate;
             }
             if (!best) {
-                best = cand;
+                best = candidate;
             }
         }
         if (best) {
@@ -1383,35 +1407,22 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
     if (!is_c_family_source(source_rel) || !is_header_include(module_path)) {
         return NULL;
     }
-
     const char *base = module_path;
     if (base[0] == '.' && base[1] == '/') {
         base += 2;
     }
-
     const cbm_gbuf_node_t *exact = resolve_exact_file_node(ctx, base, source_file_qn);
-    if (exact) {
+    if (exact || !source_rel || !source_rel[0]) {
         return exact;
     }
-
-    if (source_rel && source_rel[0]) {
-        char *dir = path_dirname(source_rel);
-        if (dir) {
-            char candidate[PKGMAP_PATH_BUF];
-            if (dir[0]) {
-                snprintf(candidate, sizeof(candidate), "%s/%s", dir, base);
-            } else {
-                snprintf(candidate, sizeof(candidate), "%s", base);
-            }
-            free(dir);
-            exact = resolve_exact_file_node(ctx, candidate, source_file_qn);
-            if (exact) {
-                return exact;
-            }
-        }
+    char *dir = path_dirname(source_rel);
+    if (!dir) {
+        return NULL;
     }
-
-    return NULL;
+    char candidate[PKGMAP_PATH_BUF];
+    snprintf(candidate, sizeof(candidate), "%s%s%s", dir, dir[0] ? "/" : "", base);
+    free(dir);
+    return resolve_exact_file_node(ctx, candidate, source_file_qn);
 }
 
 /* Resolve a sibling-file import: a bare path/name (no leading "./") that names
@@ -1427,8 +1438,7 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
  * Builds a path relative to source_rel's directory, then looks up the resulting
  * File/Module-node QN (extension is stripped by fqn_module).  Returns a borrowed
  * node or NULL.  Several filename conventions are tried in turn. */
-static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx,
-                                                   const char *source_rel,
+static const cbm_gbuf_node_t *resolve_sibling_file(cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                                    const char *source_file_qn,
                                                    const char *module_path) {
     if (!module_path || !module_path[0]) {
@@ -1479,7 +1489,7 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
         if (!qn) {
             continue;
         }
-        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+        const cbm_gbuf_node_t *n = cbm_pipeline_find_node_by_qn(ctx, qn);
         free(qn);
         if (n && import_targetable_label(n->label) &&
             (!source_file_qn || !n->qualified_name ||
@@ -1492,7 +1502,377 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
     return found;
 }
 
-const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
+static bool import_edge_local_name_span(const cbm_gbuf_edge_t *edge, const char **out_start,
+                                        size_t *out_len, bool *out_has_escape) {
+    if (out_start) {
+        *out_start = NULL;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (out_has_escape) {
+        *out_has_escape = false;
+    }
+    if (!edge || !edge->properties_json || !out_start || !out_len) {
+        return false;
+    }
+    static const char key[] = "\"local_name\":\"";
+    const char *start = strstr(edge->properties_json, key);
+    if (!start) {
+        return false;
+    }
+    start += sizeof(key) - 1;
+    bool escaped = false;
+    for (const char *end = start; *end; end++) {
+        if (escaped) {
+            if (out_has_escape) {
+                *out_has_escape = true;
+            }
+            escaped = false;
+            continue;
+        }
+        if (*end == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (*end == '"') {
+            if (end <= start) {
+                return false;
+            }
+            *out_start = start;
+            *out_len = (size_t)(end - start);
+            return true;
+        }
+    }
+    return false;
+}
+
+static char *import_edge_local_name_dup_json(const cbm_gbuf_edge_t *edge) {
+    yyjson_doc *doc = edge && edge->properties_json
+                          ? yyjson_read(edge->properties_json, strlen(edge->properties_json), 0)
+                          : NULL;
+    if (!doc) {
+        return NULL;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *local = yyjson_obj_get(root, "local_name");
+    const char *value = yyjson_is_str(local) ? yyjson_get_str(local) : NULL;
+    char *dup = value && value[0] ? cbm_strdup(value) : NULL;
+    yyjson_doc_free(doc);
+    return dup;
+}
+
+static bool import_edge_local_name_equals(const cbm_gbuf_edge_t *edge, const char *local_name) {
+    if (!local_name || !local_name[0]) {
+        return false;
+    }
+    const char *start = NULL;
+    size_t len = 0;
+    bool has_escape = false;
+    if (!import_edge_local_name_span(edge, &start, &len, &has_escape)) {
+        return false;
+    }
+    if (has_escape) {
+        char *decoded = import_edge_local_name_dup_json(edge);
+        bool match = decoded && strcmp(decoded, local_name) == 0;
+        free(decoded);
+        return match;
+    }
+    return len == strlen(local_name) && strncmp(start, local_name, len) == 0;
+}
+
+char *cbm_pipeline_import_edge_local_name_dup(const cbm_gbuf_edge_t *edge) {
+    const char *start = NULL;
+    size_t len = 0;
+    bool has_escape = false;
+    if (!import_edge_local_name_span(edge, &start, &len, &has_escape)) {
+        return NULL;
+    }
+    if (has_escape) {
+        return import_edge_local_name_dup_json(edge);
+    }
+    return cbm_strndup(start, len);
+}
+
+static const cbm_gbuf_node_t *find_file_node_for_module_qn(const cbm_gbuf_t *gbuf,
+                                                           const char *module_qn);
+
+static bool import_map_target_can_own_reexports(const cbm_gbuf_node_t *target) {
+    return target && target->label &&
+           (strcmp(target->label, "Folder") == 0 || strcmp(target->label, "Module") == 0);
+}
+
+static const cbm_gbuf_node_t *resolve_import_map_reexport_target(const cbm_gbuf_t *gbuf,
+                                                                 const cbm_gbuf_node_t *source_file,
+                                                                 const cbm_gbuf_node_t *target,
+                                                                 const char *local_name) {
+    if (!gbuf || !source_file || !target || !target->qualified_name || !local_name ||
+        !local_name[0] || strcmp(local_name, "*") == 0) {
+        return NULL;
+    }
+
+    const cbm_gbuf_node_t *owner_file = NULL;
+    if (target->label && strcmp(target->label, "File") == 0) {
+        owner_file = target;
+    } else if (import_map_target_can_own_reexports(target)) {
+        owner_file = find_file_node_for_module_qn(gbuf, target->qualified_name);
+    }
+    if (!owner_file || owner_file->id == source_file->id) {
+        return NULL;
+    }
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = 0;
+    int rc =
+        cbm_gbuf_find_edges_by_source_type(gbuf, owner_file->id, "IMPORTS", &edges, &edge_count);
+    if (rc != 0 || edge_count <= 0 || !edges) {
+        return NULL;
+    }
+
+    const cbm_gbuf_node_t *best = NULL;
+    for (int i = 0; i < edge_count; i++) {
+        if (!import_edge_local_name_equals(edges[i], local_name)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *candidate = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+        if (candidate && cbm_pipeline_label_is_import_target(candidate->label) &&
+            import_target_better(candidate, best, target->qualified_name)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+static const cbm_gbuf_node_t *import_map_source_file(const cbm_gbuf_t *gbuf,
+                                                     const char *project_name,
+                                                     const char *rel_path) {
+    if (!gbuf || !project_name || !rel_path) {
+        return NULL;
+    }
+    char *file_qn = cbm_pipeline_fqn_compute(project_name, rel_path, "__file__");
+    const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(gbuf, file_qn);
+    free(file_qn);
+    return file_node;
+}
+
+bool cbm_pipeline_import_map_entry_is_reexport(const cbm_gbuf_t *gbuf, const char *project_name,
+                                               const char *rel_path, const char *local_name,
+                                               const char *resolved_qn) {
+    if (!local_name || !resolved_qn) {
+        return false;
+    }
+    const cbm_gbuf_node_t *source_file = import_map_source_file(gbuf, project_name, rel_path);
+    if (!source_file) {
+        return false;
+    }
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(gbuf, source_file->id, "IMPORTS", &edges, &edge_count) !=
+        0) {
+        return false;
+    }
+    for (int i = 0; i < edge_count; i++) {
+        if (!import_edge_local_name_equals(edges[i], local_name)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, edges[i]->target_id);
+        const cbm_gbuf_node_t *reexported =
+            resolve_import_map_reexport_target(gbuf, source_file, target, local_name);
+        if (reexported && reexported->qualified_name &&
+            strcmp(reexported->qualified_name, resolved_qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int cbm_pipeline_build_import_map_from_edges(const cbm_gbuf_t *gbuf, const char *project_name,
+                                             const char *rel_path, const char ***out_keys,
+                                             const char ***out_vals, int *out_count) {
+    if (out_keys) {
+        *out_keys = NULL;
+    }
+    if (out_vals) {
+        *out_vals = NULL;
+    }
+    if (out_count) {
+        *out_count = 0;
+    }
+    if (!gbuf || !project_name || !rel_path || !out_keys || !out_vals || !out_count) {
+        return 0;
+    }
+
+    const cbm_gbuf_node_t *file_node = import_map_source_file(gbuf, project_name, rel_path);
+    if (!file_node) {
+        return 0;
+    }
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = 0;
+    int rc =
+        cbm_gbuf_find_edges_by_source_type(gbuf, file_node->id, "IMPORTS", &edges, &edge_count);
+    if (rc != 0 || edge_count <= 0 || !edges) {
+        return 0;
+    }
+
+    const char **keys = calloc((size_t)edge_count, sizeof(const char *));
+    const char **vals = calloc((size_t)edge_count, sizeof(const char *));
+    if (!keys || !vals) {
+        free(keys);
+        free(vals);
+        return CBM_NOT_FOUND;
+    }
+
+    int count = 0;
+    for (int i = 0; i < edge_count; i++) {
+        const cbm_gbuf_edge_t *edge = edges[i];
+        const cbm_gbuf_node_t *target = edge ? cbm_gbuf_find_by_id(gbuf, edge->target_id) : NULL;
+        char *key = cbm_pipeline_import_edge_local_name_dup(edge);
+        if (!target || !key) {
+            free(key);
+            continue;
+        }
+        const cbm_gbuf_node_t *resolved =
+            resolve_import_map_reexport_target(gbuf, file_node, target, key);
+        keys[count] = key;
+        vals[count] = resolved ? resolved->qualified_name : target->qualified_name;
+        count++;
+    }
+
+    *out_keys = keys;
+    *out_vals = vals;
+    *out_count = count;
+    return 0;
+}
+
+void cbm_pipeline_free_import_map(const char **keys, const char **vals, int count) {
+    if (keys) {
+        for (int i = 0; i < count; i++) {
+            free((void *)keys[i]);
+        }
+        free((void *)keys);
+    }
+    free((void *)vals);
+}
+
+static const cbm_gbuf_node_t *find_file_node_for_module_qn(const cbm_gbuf_t *gbuf,
+                                                           const char *module_qn) {
+    if (!gbuf || !module_qn || !module_qn[0]) {
+        return NULL;
+    }
+    char file_qn[PKGMAP_PATH_BUF];
+    int n = snprintf(file_qn, sizeof(file_qn), "%s.__file__", module_qn);
+    if (n <= 0 || (size_t)n >= sizeof(file_qn)) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *exact = cbm_gbuf_find_by_qn(gbuf, file_qn);
+    if (exact) {
+        return exact;
+    }
+
+    char qn_prefix[PKGMAP_PATH_BUF];
+    n = snprintf(qn_prefix, sizeof(qn_prefix), "%s.", module_qn);
+    if (n <= 0 || (size_t)n >= sizeof(qn_prefix)) {
+        return NULL;
+    }
+
+    const cbm_gbuf_node_t **files = NULL;
+    int file_count = 0;
+    if (cbm_gbuf_find_by_label(gbuf, "File", &files, &file_count) != 0 || !files) {
+        return NULL;
+    }
+
+    static const char file_qn_suffix[] = ".__file__";
+    const cbm_gbuf_node_t *best = NULL;
+    size_t best_len = 0;
+    bool best_ambiguous = false;
+    for (int i = 0; i < file_count; i++) {
+        const cbm_gbuf_node_t *node = files[i];
+        const char *qn = node ? node->qualified_name : NULL;
+        if (!qn || !cbm_str_starts_with(qn, qn_prefix) || !cbm_str_ends_with(qn, file_qn_suffix)) {
+            continue;
+        }
+        size_t qn_len = strlen(qn);
+        if (!best || qn_len < best_len) {
+            best = node;
+            best_len = qn_len;
+            best_ambiguous = false;
+        } else if (qn_len == best_len) {
+            best_ambiguous = true;
+        }
+    }
+    return best_ambiguous ? NULL : best;
+}
+
+static const cbm_gbuf_node_t *resolve_reexported_symbol(cbm_pipeline_ctx_t *ctx,
+                                                        const char *source_rel,
+                                                        const char *source_file_qn,
+                                                        const char *owner, const char *local_name) {
+    if (!ctx || !owner || !owner[0] || !local_name || !local_name[0] ||
+        strcmp(local_name, "*") == 0) {
+        return NULL;
+    }
+
+    char *owner_module_qn = cbm_pipeline_resolve_module(ctx, source_rel, owner);
+    const cbm_gbuf_node_t *owner_file = find_file_node_for_module_qn(ctx->gbuf, owner_module_qn);
+    if (!owner_file) {
+        free(owner_module_qn);
+        owner_module_qn = cbm_pipeline_fqn_module(ctx->project_name, owner);
+        owner_file = find_file_node_for_module_qn(ctx->gbuf, owner_module_qn);
+    }
+    if (!owner_file || (source_file_qn && owner_file->qualified_name &&
+                        strcmp(owner_file->qualified_name, source_file_qn) == 0)) {
+        free(owner_module_qn);
+        return NULL;
+    }
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int edge_count = 0;
+    int rc = cbm_gbuf_find_edges_by_source_type(ctx->gbuf, owner_file->id, "IMPORTS", &edges,
+                                                &edge_count);
+    if (rc != 0 || edge_count == 0 || !edges) {
+        free(owner_module_qn);
+        return NULL;
+    }
+    const cbm_gbuf_node_t *best = NULL;
+    for (int i = 0; i < edge_count; i++) {
+        if (!import_edge_local_name_equals(edges[i], local_name)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(ctx->gbuf, edges[i]->target_id);
+        if (target && cbm_pipeline_label_is_import_target(target->label) &&
+            import_target_better(target, best, owner_module_qn)) {
+            best = target;
+        }
+    }
+    free(owner_module_qn);
+    return best;
+}
+
+static const cbm_gbuf_node_t *resolve_reexported_import(cbm_pipeline_ctx_t *ctx,
+                                                        const char *source_rel,
+                                                        const char *source_file_qn,
+                                                        const char *module_path) {
+    if (!ctx || !module_path || !strchr(module_path, '.')) {
+        return NULL;
+    }
+
+    char owner[PKGMAP_PATH_BUF];
+    int n = snprintf(owner, sizeof(owner), "%s", module_path);
+    if (n <= 0 || (size_t)n >= sizeof(owner)) {
+        return NULL;
+    }
+    char *dot = strrchr(owner, '.');
+    if (!dot || dot == owner || dot[1] == '\0') {
+        return NULL;
+    }
+    const char *local_name = dot + 1;
+    *dot = '\0';
+
+    return resolve_reexported_symbol(ctx, source_rel, source_file_qn, owner, local_name);
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
                                                         const CBMImport *imp,
@@ -1517,8 +1897,22 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
      * path loop, which re-enters resolve_module with a DIFFERENT, shortened
      * string that the original import never named. */
     char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
-    const cbm_gbuf_node_t *target = target_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, target_qn) : NULL;
+    const cbm_gbuf_node_t *target = target_qn ? cbm_pipeline_find_node_by_qn(ctx, target_qn) : NULL;
     free(target_qn);
+    if (target) {
+        return target;
+    }
+
+    /* Strategy 1a: package/module re-export. For `from fastapi import Body`,
+     * the direct QN `fastapi.Body` may not exist; follow the package file's
+     * own IMPORTS edge for local_name=Body before falling back to duplicate
+     * short-name matching. */
+    target = resolve_reexported_import(ctx, source_rel, source_file_qn, imp->module_path);
+    if (target) {
+        return target;
+    }
+    target = resolve_reexported_symbol(ctx, source_rel, source_file_qn, imp->module_path,
+                                       imp->local_name);
     if (target) {
         return target;
     }
@@ -1586,7 +1980,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                 if (len > 0 && len < sizeof(qbuf)) {
                     memcpy(qbuf, seg, len);
                     qbuf[len] = '\0';
-                    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qbuf);
+                    const cbm_gbuf_node_t *n = cbm_pipeline_find_node_by_qn(ctx, qbuf);
                     if (n && (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0)) {
                         return n;
                     }
@@ -1668,9 +2062,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
             *dot = '\0';
             end = dot;
         }
+        char *context_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
         for (int ci = 0; ci < ncands; ci++) {
             const cbm_gbuf_node_t **hits = NULL;
             int n = 0;
+            const cbm_gbuf_node_t *best = NULL;
             if (cbm_gbuf_find_by_name(ctx->gbuf, cands[ci], &hits, &n) == 0 && hits) {
                 /* Deterministic winner: hits[] is in node-registration order,
                  * which under parallel extraction varies run to run — taking
@@ -1679,26 +2075,48 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                  * IMPORTS diff lines between two MT runs). Pick the candidate
                  * with the lexicographically smallest qualified name instead:
                  * stable, content-derived, identical for ST and MT. */
-                const cbm_gbuf_node_t *best = NULL;
                 for (int i = 0; i < n; i++) {
                     const cbm_gbuf_node_t *cand = hits[i];
-                    if (!cand || !import_targetable_label(cand->label)) {
+                    if (!cand || !cbm_pipeline_label_is_import_target(cand->label)) {
                         continue;
                     }
                     if (source_file_qn && cand->qualified_name &&
                         strcmp(cand->qualified_name, source_file_qn) == 0) {
                         continue; /* self */
                     }
-                    if (!best || (cand->qualified_name && best->qualified_name &&
-                                  strcmp(cand->qualified_name, best->qualified_name) < 0)) {
+                    if (import_target_better(cand, best, context_qn)) {
                         best = cand;
                     }
                 }
-                if (best) {
-                    return best;
+            }
+            if (best) {
+                free(context_qn);
+                return best;
+            }
+            const char **reg_qns = NULL;
+            int reg_count = 0;
+            if (cbm_registry_find_by_name(ctx->registry, cands[ci], &reg_qns, &reg_count) == 0 &&
+                reg_qns) {
+                for (int ri = 0; ri < reg_count; ri++) {
+                    const cbm_gbuf_node_t *cand = cbm_pipeline_find_node_by_qn(ctx, reg_qns[ri]);
+                    if (!cand || !cbm_pipeline_label_is_import_target(cand->label)) {
+                        continue;
+                    }
+                    if (source_file_qn && cand->qualified_name &&
+                        strcmp(cand->qualified_name, source_file_qn) == 0) {
+                        continue;
+                    }
+                    if (import_target_better(cand, best, context_qn)) {
+                        best = cand;
+                    }
                 }
             }
+            if (best) {
+                free(context_qn);
+                return best;
+            }
         }
+        free(context_qn);
     }
 
     /* Strategy 4: crate-relative module path → File/Module node.  Rust glob
@@ -1751,7 +2169,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
             snprintf(work, sizeof(work), "%s", body);
             for (;;) {
                 char *rqn = cbm_pipeline_resolve_module(ctx, source_rel, work);
-                const cbm_gbuf_node_t *n = rqn ? cbm_gbuf_find_by_qn(ctx->gbuf, rqn) : NULL;
+                const cbm_gbuf_node_t *n = rqn ? cbm_pipeline_find_node_by_qn(ctx, rqn) : NULL;
                 free(rqn);
                 if (n && import_targetable_label(n->label) &&
                     (!source_file_qn || !n->qualified_name ||
@@ -1768,6 +2186,65 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     }
 
     return NULL;
+}
+
+int cbm_pipeline_insert_import_edge(cbm_pipeline_ctx_t *ctx, int64_t source_id,
+                                    const cbm_gbuf_node_t *target, const char *local_name) {
+    if (!ctx || !ctx->gbuf || source_id <= 0 || !target || target->id <= 0 ||
+        target->id == source_id) {
+        return 0;
+    }
+
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    if (!doc) {
+        return 0;
+    }
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    if (!root ||
+        !yyjson_mut_obj_add_strcpy(doc, root, "local_name", local_name ? local_name : "")) {
+        yyjson_mut_doc_free(doc);
+        return 0;
+    }
+    yyjson_mut_doc_set_root(doc, root);
+
+    char *props = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL);
+    yyjson_mut_doc_free(doc);
+    if (!props) {
+        return 0;
+    }
+
+    int emitted =
+        cbm_gbuf_insert_edge(ctx->gbuf, source_id, target->id, "IMPORTS", props) > 0 ? 1 : 0;
+    free(props);
+    return emitted;
+}
+
+int cbm_pipeline_create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
+                                              const char *rel_path, CBMHashTable *namespace_map) {
+    if (!ctx || !ctx->gbuf || !result || !rel_path) {
+        return 0;
+    }
+
+    int count = 0;
+    char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
+    const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
+    if (!source_node) {
+        free(file_qn);
+        return 0;
+    }
+
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        if (!imp->module_path) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target =
+            cbm_pipeline_resolve_import_node(ctx, rel_path, file_qn, imp, namespace_map);
+        count += cbm_pipeline_insert_import_edge(ctx, source_node->id, target, imp->local_name);
+    }
+
+    free(file_qn);
+    return count;
 }
 
 /* ── Namespace map ───────────────────────────────────────────────── */

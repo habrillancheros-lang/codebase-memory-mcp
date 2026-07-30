@@ -326,6 +326,40 @@ TEST(resolve_qualified_ambiguous_tail_falls_through) {
     PASS();
 }
 
+TEST(resolve_qualified_imported_external_rejects_unreachable_suffix) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "Message", "proj.docs.additional.Message", "Class");
+    cbm_registry_add(r, "Message", "proj.models.Message", "Class");
+    cbm_registry_add(r, "Message", "proj.other.Message", "Class");
+
+    const char *keys[] = {"email.message"};
+    const char *vals[] = {"email.message"};
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "email.message.Message", "proj.fastapi.routing", keys, vals, 1);
+    ASSERT_TRUE(!res.qualified_name || res.qualified_name[0] == '\0');
+    ASSERT_TRUE(!res.strategy || res.strategy[0] == '\0');
+
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_dotted_receiver_rejects_unreachable_suffix_when_imports_exist) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "get", "proj.fastapi.routing.APIRouter.get", "Method");
+    cbm_registry_add(r, "get", "proj.datastructures.Headers.get", "Method");
+    cbm_registry_add(r, "get", "proj.other.Mapping.get", "Method");
+
+    const char *keys[] = {"Request"};
+    const char *vals[] = {"starlette.requests.Request"};
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "response.get", "proj.fastapi.routing", keys, vals, 1);
+    ASSERT_TRUE(!res.qualified_name || res.qualified_name[0] == '\0');
+    ASSERT_TRUE(!res.strategy || res.strategy[0] == '\0');
+
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(resolve_import_map) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "Process", "proj.pkg.worker.Process", "Function");
@@ -467,6 +501,29 @@ TEST(resolve_suffix_match) {
     ASSERT_TRUE(res.confidence >= 0.50 && res.confidence <= 0.60);
 
     cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_suffix_match_tie_is_insertion_order_independent) {
+    cbm_registry_t *forward = cbm_registry_new();
+    cbm_registry_t *reverse = cbm_registry_new();
+    ASSERT_NOT_NULL(forward);
+    ASSERT_NOT_NULL(reverse);
+
+    cbm_registry_add(forward, "store", "proj.alpha.Widget.store", "Field");
+    cbm_registry_add(forward, "store", "proj.beta.Widget.store", "Field");
+    cbm_registry_add(reverse, "store", "proj.beta.Widget.store", "Field");
+    cbm_registry_add(reverse, "store", "proj.alpha.Widget.store", "Field");
+
+    cbm_resolution_t a = cbm_registry_resolve(forward, "store", "proj.header", NULL, NULL, 0);
+    cbm_resolution_t b = cbm_registry_resolve(reverse, "store", "proj.header", NULL, NULL, 0);
+    ASSERT_STR_EQ(a.strategy, "suffix_match");
+    ASSERT_STR_EQ(b.strategy, "suffix_match");
+    ASSERT_STR_EQ(a.qualified_name, "proj.alpha.Widget.store");
+    ASSERT_STR_EQ(b.qualified_name, a.qualified_name);
+
+    cbm_registry_free(forward);
+    cbm_registry_free(reverse);
     PASS();
 }
 
@@ -768,10 +825,18 @@ TEST(tsjs_suppress_drops_weak_method_matches) {
      * suffix_match / unique_name and the parallel field_type_hint; "fuzzy" is
      * covered defensively (cbm_registry_fuzzy_resolve is not wired into the
      * resolvers today) so a future wiring cannot silently reintroduce it. */
-    ASSERT_TRUE(cbm_tsjs_suppress_weak_method_match(true, true, "suffix_match"));
-    ASSERT_TRUE(cbm_tsjs_suppress_weak_method_match(true, true, "unique_name"));
-    ASSERT_TRUE(cbm_tsjs_suppress_weak_method_match(true, true, "field_type_hint"));
-    ASSERT_TRUE(cbm_tsjs_suppress_weak_method_match(true, true, "fuzzy"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 1, "suffix_match"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_JAVASCRIPT, true, false, 1, "unique_name"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_TSX, true, false, 2, "field_type_hint"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "fuzzy"));
+    PASS();
+}
+
+TEST(registry_strategy_identifies_direct_import_map) {
+    ASSERT_TRUE(cbm_registry_strategy_is_import_map("import_map"));
+    ASSERT_FALSE(cbm_registry_strategy_is_import_map("import_map_suffix"));
+    ASSERT_FALSE(cbm_registry_strategy_is_import_map("same_module"));
+    ASSERT_FALSE(cbm_registry_strategy_is_import_map(NULL));
     PASS();
 }
 
@@ -783,23 +848,42 @@ TEST(tsjs_suppress_keeps_high_confidence_and_non_methods) {
      * enumerates the resolver's non-weak strategies: registry
      * {import_map, import_map_suffix, same_module, qualified_suffix}, parallel
      * {callee_suffix, service_pattern}, and lsp_*. */
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "same_module"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "import_map"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "import_map_suffix"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "qualified_suffix"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "callee_suffix"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "service_pattern"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "lsp_ts_method"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "lsp_cross"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, "lsp_ts_local"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "same_module"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "import_map"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "import_map_suffix"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "qualified_suffix"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "callee_suffix"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "service_pattern"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "lsp_ts_method"));
+    ASSERT_FALSE(
+        cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 2, "lsp_method_dispatch"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 2, "lsp_cross"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, "lsp_ts_local"));
     /* A bare call (is_method=false) is a free-function call → never suppressed. */
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, false, "unique_name"));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, false, "suffix_match"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, false, false, 2, "unique_name"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, false, false, 2, "suffix_match"));
     /* Non-TS/JS languages are never affected. */
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(false, true, "suffix_match"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_GO, true, false, 2, "suffix_match"));
     /* No match (NULL/empty strategy) → nothing to suppress. */
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, NULL));
-    ASSERT_FALSE(cbm_tsjs_suppress_weak_method_match(true, true, ""));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, NULL));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_TYPESCRIPT, true, false, 2, ""));
+    PASS();
+}
+
+TEST(rust_suppress_drops_only_ambiguous_weak_member_matches) {
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 2, "suffix_match"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 2, "fuzzy"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 2, "field_type_hint"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 1, "unique_name"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, true, false, 1, "suffix_match"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_RUST, false, true, 1, "unique_name"));
+    ASSERT_TRUE(cbm_suppress_weak_call_match(CBM_LANG_RUST, false, true, 2, "suffix_match"));
+    ASSERT_FALSE(cbm_suppress_weak_call_match(CBM_LANG_RUST, false, true, 2, "lsp_macro"));
     PASS();
 }
 
@@ -823,6 +907,31 @@ TEST(resolve_import_map_alias_with_suffix_hits_method) {
         cbm_registry_resolve(r, "user_logged_in.send", "proj.auth.views", keys, vals, 1);
     ASSERT_STR_EQ(res.qualified_name, "proj.auth.signals.user_logged_in.send");
     ASSERT_STR_EQ(res.strategy, "import_map");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A cfg predicate is part of a Rust definition's graph identity, but not its
+ * source-level call name.  Index both cfg-gated twins under the supplied name
+ * so a local call cannot make an unrelated cross-module definition appear to
+ * be the sole candidate. */
+TEST(resolve_cfg_gated_twins_by_source_name) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add(r, "has_permission",
+                     "proj.scripts.helpers.has_permission#cfg(target_os=\"macos\")", "Function");
+    cbm_registry_add(r, "has_permission",
+                     "proj.scripts.helpers.has_permission#cfg(not(target_os=\"macos\"))",
+                     "Function");
+    cbm_registry_add(r, "has_permission", "proj.engine.permissions.has_permission", "Function");
+
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "has_permission", "proj.scripts.helpers", NULL, NULL, 0);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_NOT_NULL(strstr(res.qualified_name, "proj.scripts.helpers.has_permission#cfg("));
+    ASSERT_STR_EQ(res.strategy, "suffix_match");
+    ASSERT_EQ(res.candidate_count, 3);
+
     cbm_registry_free(r);
     PASS();
 }
@@ -857,10 +966,13 @@ SUITE(registry) {
     RUN_TEST(resolve_same_module);
     RUN_TEST(resolve_qualified_disambiguates_same_name);
     RUN_TEST(resolve_qualified_ambiguous_tail_falls_through);
+    RUN_TEST(resolve_qualified_imported_external_rejects_unreachable_suffix);
+    RUN_TEST(resolve_dotted_receiver_rejects_unreachable_suffix_when_imports_exist);
     RUN_TEST(resolve_import_map);
     RUN_TEST(resolve_import_map_bare_function);
     RUN_TEST(resolve_import_map_bare_alias);
     RUN_TEST(resolve_import_map_alias_with_suffix_hits_method);
+    RUN_TEST(resolve_cfg_gated_twins_by_source_name);
     RUN_TEST(resolve_unique_name);
     RUN_TEST(resolve_unresolved);
     RUN_TEST(resolve_many_nodes);
@@ -870,6 +982,7 @@ SUITE(registry) {
     RUN_TEST(confidence_band_speculative);
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
+    RUN_TEST(resolve_suffix_match_tie_is_insertion_order_independent);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
@@ -894,5 +1007,7 @@ SUITE(registry) {
     RUN_TEST(perl_suppress_drops_weak_builtin_and_method_matches);
     RUN_TEST(perl_suppress_keeps_high_confidence_and_genuine_calls);
     RUN_TEST(tsjs_suppress_drops_weak_method_matches);
+    RUN_TEST(registry_strategy_identifies_direct_import_map);
     RUN_TEST(tsjs_suppress_keeps_high_confidence_and_non_methods);
+    RUN_TEST(rust_suppress_drops_only_ambiguous_weak_member_matches);
 }

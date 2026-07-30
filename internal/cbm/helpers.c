@@ -5,7 +5,8 @@
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
 #include "foundation/compat.h" // CBM_TLS
-#include <stdlib.h>            // calloc/free for the symbol-set cache
+#include <limits.h>
+#include <stdlib.h> // calloc/free for the symbol-set cache
 
 enum {
     MIN_ROUTE_LEN = 3,
@@ -166,6 +167,11 @@ bool cbm_label_is_type_like(const char *label) {
            strcmp(label, "Type") == 0 || strcmp(label, "Trait") == 0;
 }
 
+bool cbm_label_uses_source_span_selection(const char *label) {
+    return label && (strcmp(label, "Function") == 0 || strcmp(label, "Method") == 0 ||
+                     cbm_label_is_type_like(label) || strcmp(label, "Module") == 0);
+}
+
 bool cbm_is_keyword(const char *name, CBMLanguage lang) {
     if (!name || !name[0]) {
         return true;
@@ -210,22 +216,25 @@ bool cbm_is_keyword(const char *name, CBMLanguage lang) {
     return false;
 }
 
-// Builtins that appear in the keyword set above (so they are suppressed as bare
-// usages) but for which we mint a real graph node and an LSP resolution, so a
-// CALL to them must still be extracted. MUST stay in sync with kPyBuiltinNodes
-// in internal/cbm/lsp/py_builtins.c — every entry here has a "builtins.<name>"
-// node, so the resulting CALLS edge always has a target (never Module-sourced).
-static const char *python_resolvable_builtins[] = {"len",  "print", "str",   "int",
-                                                   "list", "dict",  "range", NULL};
+/* Keyword-like calls that should still be emitted as call records. Keep Python
+ * entries in sync with lsp/py_builtins.c builtins.<name> nodes. */
+static const char *const python_resolvable_builtins[] = {"len",  "print", "str",   "int",
+                                                         "list", "dict",  "range", NULL};
+static const char *const puppet_resolvable_builtins[] = {"include", NULL};
 
 bool cbm_is_resolvable_builtin(const char *name, CBMLanguage lang) {
     if (!name || !name[0]) {
         return false;
     }
-    if (lang != CBM_LANG_PYTHON) {
+    const char *const *builtins = NULL;
+    if (lang == CBM_LANG_PYTHON) {
+        builtins = python_resolvable_builtins;
+    } else if (lang == CBM_LANG_PUPPET) {
+        builtins = puppet_resolvable_builtins;
+    } else {
         return false;
     }
-    for (const char **b = python_resolvable_builtins; *b; b++) {
+    for (const char *const *b = builtins; *b; b++) {
         if (strcmp(name, *b) == 0) {
             return true;
         }
@@ -554,6 +563,13 @@ bool cbm_is_loop_node_type(const char *kind) {
     return false;
 }
 
+TSNode cbm_c_family_declarator_name(TSNode node) {
+    /* Compatibility entry point retained for branch callers. Route both APIs
+     * through the canonical #438 implementation so depth limits and terminal
+     * name kinds cannot drift across extraction pathways. */
+    return cbm_resolve_c_declarator_name_node(node);
+}
+
 // Is `kind` a chained member/subscript access node? Language-agnostic generic
 // set covering the common grammars; used only for the structural "access depth"
 // smell, so unmatched grammars simply report 0 (never wrong, just silent).
@@ -579,34 +595,90 @@ static bool is_member_access_node(const char *kind) {
     return false;
 }
 
+typedef struct {
+    TSNode node;
+    int bdepth;
+    int ldepth;
+    int adepth;
+} complexity_frame_t;
+
+typedef struct {
+    complexity_frame_t inline_items[CBM_SZ_64];
+    complexity_frame_t *items;
+    int count;
+    int capacity;
+} complexity_stack_t;
+
+static void complexity_stack_init(complexity_stack_t *stack) {
+    stack->items = stack->inline_items;
+    stack->count = 0;
+    stack->capacity = CBM_SZ_64;
+}
+
+static void complexity_stack_destroy(complexity_stack_t *stack) {
+    if (stack->items != stack->inline_items) {
+        free(stack->items);
+    }
+}
+
+/*
+ * The inline working set keeps ordinary functions allocation-free. Wider
+ * sibling sets grow geometrically, so a function with F AST nodes takes O(F)
+ * traversal time, amortized O(1) pushes, and O(W) peak scratch memory for the
+ * maximum pending frontier W. Spill storage is freed before this function
+ * returns rather than extending the extracted result's lifetime.
+ */
+static bool complexity_stack_push(complexity_stack_t *stack, complexity_frame_t frame) {
+    if (stack->count >= stack->capacity) {
+        if (stack->capacity > INT_MAX / PAIR_LEN) {
+            return false;
+        }
+        int next_capacity = stack->capacity * PAIR_LEN;
+        if ((size_t)next_capacity > SIZE_MAX / sizeof(*stack->items)) {
+            return false;
+        }
+        size_t bytes = (size_t)next_capacity * sizeof(*stack->items);
+        complexity_frame_t *grown = NULL;
+        if (stack->items == stack->inline_items) {
+            grown = (complexity_frame_t *)malloc(bytes);
+            if (grown) {
+                memcpy(grown, stack->inline_items, (size_t)stack->count * sizeof(*stack->items));
+            }
+        } else {
+            grown = (complexity_frame_t *)realloc(stack->items, bytes);
+        }
+        if (!grown) {
+            return false;
+        }
+        stack->items = grown;
+        stack->capacity = next_capacity;
+    }
+    stack->items[stack->count++] = frame;
+    return true;
+}
+
 // One traversal computing cyclomatic + cognitive + loop-nesting + access-depth
 // metrics. Each frame carries its branch-, loop- and access-nesting depth so
 // every metric (cognitive Campbell penalty, loop_depth polynomial-degree proxy,
 // max chained access depth) is produced in a single walk.
-void cbm_compute_complexity(TSNode node, const char **branching_types, cbm_complexity_t *out) {
+bool cbm_compute_complexity(TSNode node, const char **branching_types, cbm_complexity_t *out) {
     out->cyclomatic = 0;
     out->cognitive = 0;
     out->loop_count = 0;
     out->loop_depth = 0;
     out->max_access_depth = 0;
     if (!branching_types) {
-        return;
+        return true;
     }
-    struct cx_frame {
-        TSNode node;
-        int bdepth;
-        int ldepth;
-        int adepth;
-    };
-    struct cx_frame stack[BRANCHING_STACK_CAP];
-    int top = 0;
-    stack[top].node = node;
-    stack[top].bdepth = 0;
-    stack[top].ldepth = 0;
-    stack[top].adepth = 0;
-    top++;
-    while (top > 0) {
-        struct cx_frame f = stack[--top];
+    complexity_stack_t stack;
+    complexity_stack_init(&stack);
+    if (!complexity_stack_push(
+            &stack, (complexity_frame_t){.node = node, .bdepth = 0, .ldepth = 0, .adepth = 0})) {
+        complexity_stack_destroy(&stack);
+        return false;
+    }
+    while (stack.count > 0) {
+        complexity_frame_t f = stack.items[--stack.count];
         const char *kind = ts_node_type(f.node);
         bool is_branch = false;
         for (const char **t = branching_types; *t; t++) {
@@ -645,14 +717,21 @@ void cbm_compute_complexity(TSNode node, const char **branching_types, cbm_compl
             child_l = d;
         }
         uint32_t n = ts_node_child_count(f.node);
-        for (int i = (int)n - SKIP_ONE; i >= 0 && top < BRANCHING_STACK_CAP; i--) {
-            stack[top].node = ts_node_child(f.node, (uint32_t)i);
-            stack[top].bdepth = child_b;
-            stack[top].ldepth = child_l;
-            stack[top].adepth = child_a;
-            top++;
+        for (int i = (int)n - SKIP_ONE; i >= 0; i--) {
+            complexity_frame_t child = {
+                .node = ts_node_child(f.node, (uint32_t)i),
+                .bdepth = child_b,
+                .ldepth = child_l,
+                .adepth = child_a,
+            };
+            if (!complexity_stack_push(&stack, child)) {
+                complexity_stack_destroy(&stack);
+                return false;
+            }
         }
     }
+    complexity_stack_destroy(&stack);
+    return true;
 }
 
 // --- Enclosing function detection ---
@@ -848,6 +927,16 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source)
 
 static const char *func_node_name(CBMArena *a, TSNode func_node, const char *source,
                                   CBMLanguage lang) {
+    if ((lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
+         lang == CBM_LANG_GLSL || lang == CBM_LANG_HLSL || lang == CBM_LANG_ISPC ||
+         lang == CBM_LANG_SLANG || lang == CBM_LANG_OBJC) &&
+        strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        TSNode c_name = cbm_c_family_declarator_name(func_node);
+        if (!ts_node_is_null(c_name)) {
+            return cbm_node_text(a, c_name, source);
+        }
+    }
+
     // Wolfram: set_delayed_top/set_top/set_delayed/set — LHS is apply(user_symbol("f"), ...)
     if (lang == CBM_LANG_WOLFRAM) {
         const char *nk = ts_node_type(func_node);

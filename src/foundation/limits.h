@@ -14,7 +14,6 @@
 typedef enum {
     CBM_READ_OK = 0,    /* file read successfully */
     CBM_READ_OPEN_FAIL, /* could not open (missing / permission) */
-    CBM_READ_EMPTY,     /* zero/negative size — benign, nothing to index */
     CBM_READ_OVERSIZED, /* size exceeds cbm_max_file_bytes() */
     CBM_READ_OOM,       /* buffer allocation failed */
 } cbm_read_status_t;

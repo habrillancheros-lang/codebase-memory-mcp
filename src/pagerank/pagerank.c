@@ -1,0 +1,855 @@
+/*
+ * pagerank.c — PageRank (node) + LinkRank (edge) ranking for codebase graphs.
+ *
+ * References:
+ *   - aider repomap.py (github.com/Aider-AI/aider/blob/main/aider/repomap.py)
+ *   - NetworkX pagerank (networkx/algorithms/link_analysis/pagerank_alg.py)
+ *   - Kim et al. (2010) LinkRank, arXiv:0902.3728
+ *   - nazgob/PageRank (github.com/nazgob/PageRank/blob/master/algorithm.c)
+ */
+
+#include "pagerank.h"
+#include <cli/cli.h>
+#include <foundation/compat.h>
+#include <foundation/log.h>
+#include <limits.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <sqlite3.h>
+
+/* ── Default edge weights (aider/RepoMapper-inspired) ──────── */
+
+/* Tuned for Python/JS/TS codebases where USAGE edges capture type references,
+ * attribute access, and isinstance — the primary way classes are referenced.
+ *
+ * Key design choices:
+ *   - USAGE raised to 0.7: classes like EventContext have 400 USAGE refs but
+ *     were ranked #9 at 0.2 weight. USAGE is the dominant reference type in
+ *     Python/JS (type hints, attribute access, isinstance).
+ *   - TESTS lowered to 0.05: 3900 test edges were inflating production function
+ *     scores. A function called by 50 tests shouldn't outrank one called by
+ *     20 production functions.
+ *   - DEFINES lowered to 0.1: "Module DEFINES Function" edges leak rank to
+ *     container nodes without indicating architectural importance.
+ *   - WRITES/DECORATES explicit: small but non-zero contribution. */
+const cbm_edge_weights_t CBM_DEFAULT_EDGE_WEIGHTS = {
+    .calls = 1.0, .defines_method = 0.5, .defines = 0.1,
+    .imports = 0.3, .usage = 0.7, .configures = 0.1,
+    .http_calls = 0.5, .async_calls = 0.8,
+    .tests = 0.05, .writes = 0.15, .decorates = 0.2,
+    .default_weight = 0.1,
+    .member_rank_factor = 0.5
+};
+
+/* ── Edge weight lookup (ordered by frequency) ─────────────── */
+
+static double edge_type_weight(const cbm_edge_weights_t *w, const char *type) {
+    if (!type) return w->default_weight;
+    /* Ordered by frequency (most common first for fast path) */
+    if (strcmp(type, "CALLS") == 0)          return w->calls;
+    if (strcmp(type, "DEFINES") == 0)        return w->defines;
+    if (strcmp(type, "TESTS") == 0)          return w->tests;
+    if (strcmp(type, "USAGE") == 0)          return w->usage;
+    if (strcmp(type, "DEFINES_METHOD") == 0) return w->defines_method;
+    if (strcmp(type, "WRITES") == 0)         return w->writes;
+    if (strcmp(type, "CONFIGURES") == 0)     return w->configures;
+    if (strcmp(type, "IMPORTS") == 0)        return w->imports;
+    if (strcmp(type, "DECORATES") == 0)      return w->decorates;
+    if (strcmp(type, "MEMBER_OF") == 0)      return w->member_rank_factor;
+    if (strcmp(type, "HTTP_CALLS") == 0)     return w->http_calls;
+    if (strcmp(type, "ASYNC_CALLS") == 0)    return w->async_calls;
+    return w->default_weight;
+}
+
+/* ── Internal edge struct ────────────────────────────────────── */
+
+typedef struct {
+    int src_idx;
+    int dst_idx;
+    int64_t edge_id;
+    char *project;
+    double weight;
+    bool is_calls;  /* DF-1: true if edge type == "CALLS" */
+} pr_edge_t;
+
+enum {
+    CBM_PAGERANK_GROWTH_FACTOR = 2,
+    CBM_RANK_SQL_BUF = 256,
+};
+
+/* ── ISO timestamp helper ────────────────────────────────────── */
+
+static void iso_now(char *buf, size_t sz) {
+    time_t t = time(NULL);
+    struct tm tm;
+#ifdef _WIN32
+    gmtime_s(&tm, &t);
+#else
+    gmtime_r(&t, &tm);
+#endif
+    strftime(buf, sz, "%Y-%m-%dT%H:%M:%SZ", &tm);
+}
+
+/* ── Hash map: node_id -> array index (linear probing) ──────── */
+
+typedef struct {
+    int64_t *keys;
+    int *vals;
+    int cap;
+} id_map_t;
+
+static int id_map_init(id_map_t *m, int n) {
+    m->cap = n * CBM_HASHMAP_LOAD_FACTOR + 1;
+    m->keys = calloc((size_t)m->cap, sizeof(int64_t));
+    m->vals = calloc((size_t)m->cap, sizeof(int));
+    if (!m->keys || !m->vals) {
+        free(m->keys); free(m->vals);
+        m->keys = NULL; m->vals = NULL;
+        return -1;
+    }
+    memset(m->vals, -1, (size_t)m->cap * sizeof(int));
+    return 0;
+}
+
+static void id_map_put(id_map_t *m, int64_t key, int val) {
+    int h = (int)((uint64_t)key % (uint64_t)m->cap);
+    while (m->keys[h] != 0 && m->keys[h] != key)
+        h = (h + 1) % m->cap;
+    m->keys[h] = key;
+    m->vals[h] = val;
+}
+
+static int id_map_get(const id_map_t *m, int64_t key) {
+    int h = (int)((uint64_t)key % (uint64_t)m->cap);
+    while (m->keys[h] != 0) {
+        if (m->keys[h] == key) return m->vals[h];
+        h = (h + 1) % m->cap;
+    }
+    return -1;
+}
+
+static void id_map_free(id_map_t *m) {
+    free(m->keys);
+    free(m->vals);
+    m->keys = NULL;
+    m->vals = NULL;
+}
+
+static int grow_node_arrays(int64_t **node_ids, char ***node_labels,
+                            char ***node_projects, int new_cap) {
+    /* These arrays own child strings. Use realloc rather than safe_realloc so
+     * OOM preserves the old arrays and cleanup can still free their children. */
+    int64_t *new_ids = realloc(*node_ids, (size_t)new_cap * sizeof(int64_t));
+    if (!new_ids) return -1;
+    *node_ids = new_ids;
+    char **new_labels = realloc(*node_labels, (size_t)new_cap * sizeof(char *));
+    if (!new_labels) return -1;
+    *node_labels = new_labels;
+    char **new_projects = realloc(*node_projects, (size_t)new_cap * sizeof(char *));
+    if (!new_projects) return -1;
+    *node_projects = new_projects;
+    return 0;
+}
+
+static int grow_edge_array(pr_edge_t **edges, int new_cap) {
+    /* pr_edge_t owns project strings, so preserve the old array on OOM. */
+    pr_edge_t *new_edges = realloc(*edges, (size_t)new_cap * sizeof(pr_edge_t));
+    if (!new_edges) return -1;
+    *edges = new_edges;
+    return 0;
+}
+
+static int next_pagerank_capacity(int cap, int *out) {
+    if (!out || cap <= 0 || cap > INT_MAX / CBM_PAGERANK_GROWTH_FACTOR) {
+        return -1;
+    }
+    *out = cap * CBM_PAGERANK_GROWTH_FACTOR;
+    return 0;
+}
+
+/* ── Scope -> SQL WHERE clause (DRY: one function) ──────────── */
+
+static const char *scope_where(cbm_rank_scope_t scope) {
+    switch (scope) {
+    case CBM_RANK_SCOPE_PROJECT: return "project = ?1";
+    case CBM_RANK_SCOPE_DEPS:   return "project LIKE ?1 || '.dep.%'";
+    case CBM_RANK_SCOPE_FULL:
+    default:                     return "(project = ?1 OR project LIKE ?1 || '.dep.%')";
+    }
+}
+
+static cbm_rank_scope_t rank_scope_from_config(cbm_config_t *cfg) {
+    const char *scope = cbm_config_get(cfg, CBM_CONFIG_RANK_SCOPE, NULL);
+    if (!scope || !scope[0] || strcmp(scope, "full") == 0) {
+        return CBM_DEFAULT_RANK_SCOPE;
+    }
+    if (strcmp(scope, "project") == 0) {
+        return CBM_RANK_SCOPE_PROJECT;
+    }
+    if (strcmp(scope, "deps") == 0) {
+        return CBM_RANK_SCOPE_DEPS;
+    }
+    return CBM_DEFAULT_RANK_SCOPE;
+}
+
+static bool rank_enabled_from_config(cbm_config_t *cfg) {
+    return cfg ? cbm_config_get_bool(cfg, CBM_CONFIG_RANK_ENABLED, true) : true;
+}
+
+static int clear_rank_rows_for_project(cbm_store_t *store, const char *project) {
+    if (!store || !project || !project[0]) return -1;
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db || cbm_store_exec(store, "SAVEPOINT cbm_disable_rank") != CBM_STORE_OK) return -1;
+
+    static const char *tables[] = {"pagerank", "linkrank", "node_degree"};
+    sqlite3_stmt *stmt = NULL;
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        char sql[CBM_RANK_SQL_BUF];
+        int n = snprintf(sql, sizeof(sql), "DELETE FROM %s WHERE %s", tables[i],
+                         scope_where(CBM_RANK_SCOPE_FULL));
+        if (n < 0 || (size_t)n >= sizeof(sql) ||
+            sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+            goto rollback;
+        }
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(stmt) != SQLITE_DONE) goto rollback;
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+    }
+
+    if (sqlite3_prepare_v2(
+            db,
+            "DELETE FROM derived_view_state WHERE project = ?1 AND view_name IN "
+            "('pagerank', 'linkrank', 'node_degree')",
+            -1, &stmt, NULL) != SQLITE_OK) {
+        goto rollback;
+    }
+    sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(stmt) != SQLITE_DONE) goto rollback;
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+    if (cbm_store_exec(store, "RELEASE cbm_disable_rank") != CBM_STORE_OK) goto rollback;
+    return 0;
+
+rollback:
+    sqlite3_finalize(stmt);
+    (void)cbm_store_exec(store, "ROLLBACK TO cbm_disable_rank");
+    (void)cbm_store_exec(store, "RELEASE cbm_disable_rank");
+    return -1;
+}
+
+typedef enum {
+    CBM_RANK_REFRESH_POLICY_AT_PUBLISH = 0,
+    CBM_RANK_REFRESH_POLICY_DEFER_EXACT_DELTA_REINDEXES,
+    CBM_RANK_REFRESH_POLICY_DEFER_ALL_INCREMENTAL_REINDEXES,
+} cbm_rank_refresh_policy_t;
+
+static cbm_rank_refresh_policy_t rank_refresh_policy_from_config(cbm_config_t *cfg) {
+    const char *policy = cfg ? cbm_config_get(cfg, CBM_CONFIG_RANK_REFRESH,
+                                             CBM_RANK_REFRESH_DEFAULT)
+                             : CBM_RANK_REFRESH_DEFAULT;
+    if (!policy || !policy[0]) {
+        policy = CBM_RANK_REFRESH_DEFAULT;
+    }
+    if (strcmp(policy, CBM_RANK_REFRESH_AT_PUBLISH) == 0) {
+        return CBM_RANK_REFRESH_POLICY_AT_PUBLISH;
+    }
+    if (strcmp(policy, CBM_RANK_REFRESH_DEFER_EXACT_DELTA_REINDEXES) == 0) {
+        return CBM_RANK_REFRESH_POLICY_DEFER_EXACT_DELTA_REINDEXES;
+    }
+    if (strcmp(policy, CBM_RANK_REFRESH_DEFER_ALL_INCREMENTAL_REINDEXES) == 0) {
+        return CBM_RANK_REFRESH_POLICY_DEFER_ALL_INCREMENTAL_REINDEXES;
+    }
+    return CBM_RANK_REFRESH_POLICY_AT_PUBLISH;
+}
+
+static bool rank_refresh_policy_allows_defer(cbm_rank_refresh_policy_t policy,
+                                             cbm_rank_refresh_publish_t publish_kind) {
+    if (policy == CBM_RANK_REFRESH_POLICY_DEFER_EXACT_DELTA_REINDEXES) {
+        return publish_kind == CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_EXACT;
+    }
+    if (policy == CBM_RANK_REFRESH_POLICY_DEFER_ALL_INCREMENTAL_REINDEXES) {
+        return publish_kind == CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_EXACT ||
+               publish_kind == CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_CONTAINMENT ||
+               publish_kind == CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_FALLBACK;
+    }
+    return false;
+}
+
+cbm_rank_refresh_publish_t
+cbm_rank_refresh_publish_from_pipeline(cbm_pipeline_publish_kind_t publish_kind,
+                                       bool incremental_fallback) {
+    switch (publish_kind) {
+    case CBM_PIPELINE_PUBLISH_INCREMENTAL_EXACT:
+        return CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_EXACT;
+    case CBM_PIPELINE_PUBLISH_INCREMENTAL_CONTAINMENT:
+        return CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_CONTAINMENT;
+    case CBM_PIPELINE_PUBLISH_INCREMENTAL_NOOP:
+        return CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_NOOP;
+    case CBM_PIPELINE_PUBLISH_FULL:
+        return incremental_fallback ? CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_FALLBACK
+                                    : CBM_RANK_REFRESH_PUBLISH_FULL;
+    case CBM_PIPELINE_PUBLISH_NONE:
+    default:
+        return CBM_RANK_REFRESH_PUBLISH_FULL;
+    }
+}
+
+/* ── Core PageRank + LinkRank ────────────────────────────────── */
+
+int cbm_pagerank_compute(cbm_store_t *store, const char *project,
+                         double damping, double epsilon, int max_iter,
+                         const cbm_edge_weights_t *weights,
+                         cbm_rank_scope_t scope) {
+    if (!store || !project || !project[0]) return -1;
+    if (!weights) weights = &CBM_DEFAULT_EDGE_WEIGHTS;
+    /* Reject out-of-range AND NaN. IEEE-754 makes every NaN comparison false,
+     * so the naive `damping < 0 || damping > 1` form lets NaN through (it then
+     * poisons every rank and prevents convergence). The inverted-range form
+     * `!(x >= lo && x <= hi)` rejects NaN because the inner >= is false.
+     * NaN is reachable via config (strtod parses "nan") since damping/epsilon
+     * became user-tunable. */
+    if (!(damping >= 0.0 && damping <= 1.0)) damping = CBM_PAGERANK_DAMPING;
+    if (max_iter <= 0) max_iter = CBM_PAGERANK_MAX_ITER;
+    if (!(epsilon > 0.0)) epsilon = CBM_PAGERANK_EPSILON;
+
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db) return -1;
+
+    /* All heap pointers initialized to NULL for safe cleanup via goto */
+    int64_t *node_ids = NULL;
+    pr_edge_t *edges = NULL;
+    double *out_weight = NULL, *rank = NULL, *new_rank = NULL;
+    /* DF-1: degree accumulators (freed at cleanup) */
+    int *total_in = NULL, *total_out = NULL;
+    int *calls_in = NULL, *calls_out = NULL;
+    double *w_in = NULL;
+    double *lr_in = NULL;
+    id_map_t map = {0};
+    int N = 0, E = 0, result = -1;
+    bool pagerank_written = false;
+    bool linkrank_written = false;
+    bool node_degree_written = false;
+
+    char **node_labels = NULL;   /* label per node, parallel to node_ids */
+    char **node_projects = NULL; /* owning project per node, parallel to node_ids */
+
+    /* ── Step 1: Load node IDs + labels ───────────────────── */
+    char sql_buf[512];
+    snprintf(sql_buf, sizeof(sql_buf), "SELECT id, label, project FROM nodes WHERE %s",
+             scope_where(scope));
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql_buf, -1, &stmt, NULL) != SQLITE_OK)
+        return -1;
+    sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+
+    int cap = CBM_PAGERANK_INITIAL_CAP;
+    node_ids = malloc((size_t)cap * sizeof(int64_t));
+    node_labels = malloc((size_t)cap * sizeof(char *));
+    node_projects = malloc((size_t)cap * sizeof(char *));
+    if (!node_ids || !node_labels || !node_projects) {
+        sqlite3_finalize(stmt);
+        free(node_ids);
+        free(node_labels);
+        free(node_projects);
+        return -1;
+    }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (N >= cap) {
+            int new_cap = 0;
+            if (next_pagerank_capacity(cap, &new_cap) != 0 ||
+                grow_node_arrays(&node_ids, &node_labels, &node_projects, new_cap) != 0) {
+                sqlite3_finalize(stmt);
+                stmt = NULL;
+                goto cleanup;
+            }
+            cap = new_cap;
+        }
+        node_ids[N] = sqlite3_column_int64(stmt, 0);
+        const char *lbl = (const char *)sqlite3_column_text(stmt, 1);
+        const char *proj = (const char *)sqlite3_column_text(stmt, 2);
+        char *label_copy = lbl ? cbm_strdup(lbl) : NULL;
+        char *project_copy = cbm_strdup((proj && proj[0]) ? proj : project);
+        if ((lbl && !label_copy) || !project_copy) {
+            free(label_copy);
+            free(project_copy);
+            sqlite3_finalize(stmt);
+            stmt = NULL;
+            goto cleanup;
+        }
+        node_labels[N] = label_copy;
+        node_projects[N] = project_copy;
+        N++;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    if (N == 0) {
+        free(node_ids);
+        free(node_labels); /* no strdup'd elements since N==0 */
+        free(node_projects);
+        return 0;
+    }
+
+    /* Build id->index map */
+    if (id_map_init(&map, N) != 0) {
+        free(node_ids);
+        /* free all strdup'd labels accumulated before the failure */
+        for (int i = 0; i < N; i++) free(node_labels[i]);
+        free(node_labels);
+        for (int i = 0; i < N; i++) free(node_projects[i]);
+        free(node_projects);
+        return -1;
+    }
+    for (int i = 0; i < N; i++) id_map_put(&map, node_ids[i], i);
+
+    /* ── Step 2: Load weighted edges ──────────────────────── */
+    snprintf(sql_buf, sizeof(sql_buf),
+             "SELECT id, source_id, target_id, type, project FROM edges WHERE %s",
+             scope_where(scope));
+    if (sqlite3_prepare_v2(db, sql_buf, -1, &stmt, NULL) != SQLITE_OK)
+        goto cleanup;
+    sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+
+    int ecap = CBM_PAGERANK_INITIAL_CAP;
+    edges = malloc((size_t)ecap * sizeof(pr_edge_t));
+    if (!edges) { sqlite3_finalize(stmt); goto cleanup; }
+
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        int64_t eid = sqlite3_column_int64(stmt, 0);
+        int64_t src = sqlite3_column_int64(stmt, 1);
+        int64_t dst = sqlite3_column_int64(stmt, 2);
+        const char *type = (const char *)sqlite3_column_text(stmt, 3);
+        const char *edge_project = (const char *)sqlite3_column_text(stmt, 4);
+
+        int si = id_map_get(&map, src);
+        int di = id_map_get(&map, dst);
+        if (si < 0 || di < 0) continue;
+
+        if (E >= ecap) {
+            int new_ecap = 0;
+            if (next_pagerank_capacity(ecap, &new_ecap) != 0 ||
+                grow_edge_array(&edges, new_ecap) != 0) {
+                sqlite3_finalize(stmt);
+                stmt = NULL;
+                goto cleanup;
+            }
+            ecap = new_ecap;
+        }
+        char *edge_project_copy = cbm_strdup((edge_project && edge_project[0]) ? edge_project : project);
+        if (!edge_project_copy) {
+            sqlite3_finalize(stmt);
+            stmt = NULL;
+            goto cleanup;
+        }
+        edges[E].src_idx = si;
+        edges[E].dst_idx = di;
+        edges[E].edge_id = eid;
+        edges[E].project = edge_project_copy;
+        edges[E].weight = edge_type_weight(weights, type);
+        edges[E].is_calls = (type && strcmp(type, "CALLS") == 0);
+        E++;
+    }
+    sqlite3_finalize(stmt);
+    stmt = NULL;
+
+    /* ── Step 3: Allocate computation buffers ─────────────── */
+    out_weight = calloc((size_t)N, sizeof(double));
+    rank = malloc((size_t)N * sizeof(double));
+    new_rank = malloc((size_t)N * sizeof(double));
+    if (!out_weight || !rank || !new_rank) goto cleanup;
+
+    /* DF-1: Allocate degree accumulators (OOM-safe: if any fails, skip degree) */
+    total_in = calloc((size_t)N, sizeof(int));
+    total_out = calloc((size_t)N, sizeof(int));
+    calls_in = calloc((size_t)N, sizeof(int));
+    calls_out = calloc((size_t)N, sizeof(int));
+    w_in = calloc((size_t)N, sizeof(double));
+
+    for (int e = 0; e < E; e++) {
+        int s = edges[e].src_idx;
+        int d = edges[e].dst_idx;
+        out_weight[s] += edges[e].weight;
+        /* Degree accumulators — guarded against OOM */
+        if (total_in) { total_out[s]++; total_in[d]++; }
+        if (w_in) { w_in[d] += edges[e].weight; }
+        if (edges[e].is_calls && calls_in) { calls_out[s]++; calls_in[d]++; }
+    }
+
+    /* ── Step 4: Power iteration ──────────────────────────── */
+    double init_rank = 1.0 / N;
+    for (int i = 0; i < N; i++) rank[i] = init_rank;
+
+    double base = (1.0 - damping) / N;
+    int iter;
+    for (iter = 0; iter < max_iter; iter++) {
+        for (int i = 0; i < N; i++) new_rank[i] = base;
+
+        /* Distribute rank along weighted edges */
+        for (int e = 0; e < E; e++) {
+            int s = edges[e].src_idx;
+            if (out_weight[s] > 0.0) {
+                new_rank[edges[e].dst_idx] +=
+                    damping * rank[s] * edges[e].weight / out_weight[s];
+            }
+        }
+
+        /* Dangling node handling (NetworkX convention) */
+        double dangling_sum = 0.0;
+        for (int i = 0; i < N; i++) {
+            if (out_weight[i] == 0.0) dangling_sum += rank[i];
+        }
+        if (dangling_sum > 0.0) {
+            double add = damping * dangling_sum / N;
+            for (int i = 0; i < N; i++) new_rank[i] += add;
+        }
+
+        /* Convergence: L2 norm of rank delta */
+        double delta = 0.0;
+        for (int i = 0; i < N; i++) {
+            double d = new_rank[i] - rank[i];
+            delta += d * d;
+        }
+        delta = sqrt(delta);
+
+        /* Swap buffers */
+        double *tmp = rank; rank = new_rank; new_rank = tmp;
+
+        if (delta < epsilon) { iter++; break; }
+    }
+
+    /* Member-rank propagation is handled naturally by MEMBER_OF edges
+     * (Method→Class) inserted during the pipeline. No post-hoc aggregation
+     * needed — the power iteration above already propagated rank via
+     * MEMBER_OF edges at the configured member_rank_factor weight. */
+
+    /* ── Step 5: Store PageRank in db ─────────────────────── */
+    char ts[CBM_ISO_TIMESTAMP_LEN];
+    iso_now(ts, sizeof(ts));
+
+    /* Rank tables do not include a scope column. Clear project and dependency
+     * ranks before writing any scope so narrower recomputes cannot leave stale
+     * rows from a previous full-scope compute. */
+    snprintf(sql_buf, sizeof(sql_buf), "DELETE FROM pagerank WHERE %s",
+             scope_where(CBM_RANK_SCOPE_FULL));
+    if (sqlite3_prepare_v2(db, sql_buf, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+    }
+
+    /* Batch insert within transaction */
+    sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    /* Node projects were loaded with node_ids, preserving dependency attribution
+     * without doing an indexed SELECT per stored row. */
+    const char *ins_sql =
+        "INSERT OR REPLACE INTO pagerank "
+        "(node_id, project, rank, computed_at) "
+        "VALUES (?1, ?2, ?3, ?4)";
+    sqlite3_stmt *ins_stmt = NULL;
+    if (sqlite3_prepare_v2(db, ins_sql, -1, &ins_stmt, NULL) == SQLITE_OK) {
+        pagerank_written = true;
+        for (int i = 0; i < N; i++) {
+            sqlite3_bind_int64(ins_stmt, 1, node_ids[i]);
+            sqlite3_bind_text(ins_stmt, 2, node_projects[i], -1, SQLITE_TRANSIENT);
+            sqlite3_bind_double(ins_stmt, 3, rank[i]);
+            sqlite3_bind_text(ins_stmt, 4, ts, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(ins_stmt) != SQLITE_DONE) {
+                pagerank_written = false;
+            }
+            sqlite3_reset(ins_stmt);
+        }
+        sqlite3_finalize(ins_stmt);
+    }
+    sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+
+    /* ── Step 6: Compute LinkRank for edges ───────────────── */
+    snprintf(sql_buf, sizeof(sql_buf), "DELETE FROM linkrank WHERE %s",
+             scope_where(CBM_RANK_SCOPE_FULL));
+    if (sqlite3_prepare_v2(db, sql_buf, -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+        sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        stmt = NULL;
+    }
+
+    if (total_in) {
+        lr_in = calloc((size_t)N, sizeof(double));
+    }
+
+    const char *lr_sql =
+        "INSERT OR REPLACE INTO linkrank "
+        "(edge_id, project, rank, computed_at) "
+        "VALUES (?1, ?2, ?3, ?4)";
+    sqlite3_stmt *lr_stmt = NULL;
+    bool have_lr_stmt = sqlite3_prepare_v2(db, lr_sql, -1, &lr_stmt, NULL) == SQLITE_OK;
+    if (have_lr_stmt) {
+        linkrank_written = true;
+        sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+    }
+    for (int e = 0; e < E; e++) {
+        int s_idx = edges[e].src_idx;
+        double lr = 0.0;
+        if (out_weight[s_idx] > 0.0) {
+            lr = rank[s_idx] * edges[e].weight / out_weight[s_idx];
+        }
+        if (lr_in) {
+            lr_in[edges[e].dst_idx] += lr;
+        }
+        if (have_lr_stmt) {
+            sqlite3_bind_int64(lr_stmt, 1, edges[e].edge_id);
+            sqlite3_bind_text(lr_stmt, 2, edges[e].project, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_double(lr_stmt, 3, lr);
+            sqlite3_bind_text(lr_stmt, 4, ts, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(lr_stmt) != SQLITE_DONE) {
+                linkrank_written = false;
+            }
+            sqlite3_reset(lr_stmt);
+        }
+    }
+    if (have_lr_stmt) {
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+        sqlite3_finalize(lr_stmt);
+        lr_stmt = NULL;
+    }
+
+    /* ── Step 7: Compute and store node_degree ──────────── */
+    if (total_in) {
+        /* Clear old degree data */
+        snprintf(sql_buf, sizeof(sql_buf), "DELETE FROM node_degree WHERE %s",
+                 scope_where(CBM_RANK_SCOPE_FULL));
+        if (sqlite3_prepare_v2(db, sql_buf, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, project, -1, SQLITE_TRANSIENT);
+            sqlite3_step(stmt);
+            sqlite3_finalize(stmt);
+            stmt = NULL;
+        }
+        /* Batch insert — O(N) within single transaction */
+        sqlite3_exec(db, "BEGIN", NULL, NULL, NULL);
+        const char *deg_sql =
+            "INSERT OR REPLACE INTO node_degree "
+            "(node_id, project, total_in, total_out, calls_in, calls_out, "
+            " weighted_in, weighted_out, linkrank_in, computed_at) "
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)";
+        sqlite3_stmt *deg_stmt = NULL;
+        if (sqlite3_prepare_v2(db, deg_sql, -1, &deg_stmt, NULL) == SQLITE_OK) {
+            node_degree_written = true;
+            for (int i = 0; i < N; i++) {
+                sqlite3_bind_int64(deg_stmt, 1, node_ids[i]);
+                sqlite3_bind_text(deg_stmt, 2, node_projects[i], -1, SQLITE_TRANSIENT);
+                sqlite3_bind_int(deg_stmt, 3, total_in[i]);
+                sqlite3_bind_int(deg_stmt, 4, total_out[i]);
+                sqlite3_bind_int(deg_stmt, 5, calls_in ? calls_in[i] : 0);
+                sqlite3_bind_int(deg_stmt, 6, calls_out ? calls_out[i] : 0);
+                sqlite3_bind_double(deg_stmt, 7, w_in ? w_in[i] : 0.0);
+                sqlite3_bind_double(deg_stmt, 8, out_weight[i]);
+                sqlite3_bind_double(deg_stmt, 9, lr_in ? lr_in[i] : 0.0);
+                sqlite3_bind_text(deg_stmt, 10, ts, -1, SQLITE_TRANSIENT);
+                if (sqlite3_step(deg_stmt) != SQLITE_DONE) {
+                    node_degree_written = false;
+                }
+                sqlite3_reset(deg_stmt);
+            }
+            sqlite3_finalize(deg_stmt);
+        }
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    }
+
+    /* ── Logging ──────────────────────────────────────────── */
+    char iter_s[CBM_LOG_INT_BUF], n_s[CBM_LOG_INT_BUF], e_s[CBM_LOG_INT_BUF];
+    snprintf(iter_s, sizeof(iter_s), "%d", iter);
+    snprintf(n_s, sizeof(n_s), "%d", N);
+    snprintf(e_s, sizeof(e_s), "%d", E);
+    cbm_log_info("pagerank.done", "project", project,
+                 "nodes", n_s, "edges", e_s, "iterations", iter_s);
+
+    if (pagerank_written) {
+        (void)cbm_store_set_derived_view_state(store, project, CBM_STORE_DERIVED_VIEW_PAGERANK,
+                                               CBM_STORE_DERIVED_GENERATION_UNKNOWN,
+                                               CBM_STORE_DERIVED_STATUS_COMPLETE);
+    }
+    if (linkrank_written) {
+        (void)cbm_store_set_derived_view_state(store, project, CBM_STORE_DERIVED_VIEW_LINKRANK,
+                                               CBM_STORE_DERIVED_GENERATION_UNKNOWN,
+                                               CBM_STORE_DERIVED_STATUS_COMPLETE);
+    }
+    if (node_degree_written) {
+        (void)cbm_store_set_derived_view_state(store, project, CBM_STORE_DERIVED_VIEW_NODE_DEGREE,
+                                               CBM_STORE_DERIVED_GENERATION_UNKNOWN,
+                                               CBM_STORE_DERIVED_STATUS_COMPLETE);
+    }
+
+    result = N;
+
+cleanup:
+    if (stmt) sqlite3_finalize(stmt);  /* defensive: finalize any in-flight stmt */
+    free(node_ids);
+    if (node_labels) {
+        for (int i = 0; i < N; i++) free(node_labels[i]);
+        free(node_labels);
+    }
+    if (node_projects) {
+        for (int i = 0; i < N; i++) free(node_projects[i]);
+        free(node_projects);
+    }
+    id_map_free(&map);
+    if (edges) {
+        for (int e = 0; e < E; e++) free(edges[e].project);
+    }
+    free(edges);
+    free(out_weight);
+    free(rank);
+    free(new_rank);
+    free(total_in);
+    free(total_out);
+    free(calls_in);
+    free(calls_out);
+    free(w_in);
+    free(lr_in);
+    return result;
+}
+
+int cbm_pagerank_compute_default(cbm_store_t *store, const char *project) {
+    return cbm_pagerank_compute(store, project,
+        CBM_PAGERANK_DAMPING, CBM_PAGERANK_EPSILON,
+        CBM_PAGERANK_MAX_ITER, &CBM_DEFAULT_EDGE_WEIGHTS,
+        CBM_DEFAULT_RANK_SCOPE);
+}
+
+int cbm_pagerank_compute_with_config(cbm_store_t *store, const char *project,
+                                     cbm_config_t *cfg) {
+    if (!rank_enabled_from_config(cfg)) {
+        cbm_log_info("pagerank.skip", "project", project ? project : "", "reason", "disabled");
+        return clear_rank_rows_for_project(store, project);
+    }
+    if (!cfg) return cbm_pagerank_compute_default(store, project);
+
+    cbm_edge_weights_t w;
+    w.calls          = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_CALLS,          CBM_DEFAULT_EDGE_WEIGHTS.calls);
+    w.defines_method = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_DEFINES_METHOD, CBM_DEFAULT_EDGE_WEIGHTS.defines_method);
+    w.defines        = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_DEFINES,        CBM_DEFAULT_EDGE_WEIGHTS.defines);
+    w.imports        = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_IMPORTS,        CBM_DEFAULT_EDGE_WEIGHTS.imports);
+    w.usage          = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_USAGE,          CBM_DEFAULT_EDGE_WEIGHTS.usage);
+    w.configures     = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_CONFIGURES,     CBM_DEFAULT_EDGE_WEIGHTS.configures);
+    w.http_calls     = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_HTTP_CALLS,     CBM_DEFAULT_EDGE_WEIGHTS.http_calls);
+    w.async_calls    = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_ASYNC_CALLS,    CBM_DEFAULT_EDGE_WEIGHTS.async_calls);
+    w.tests          = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_TESTS,          CBM_DEFAULT_EDGE_WEIGHTS.tests);
+    w.writes         = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_WRITES,         CBM_DEFAULT_EDGE_WEIGHTS.writes);
+    w.decorates      = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_DECORATES,      CBM_DEFAULT_EDGE_WEIGHTS.decorates);
+    w.default_weight      = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_DEFAULT,        CBM_DEFAULT_EDGE_WEIGHTS.default_weight);
+    w.member_rank_factor  = cbm_config_get_double(cfg, CBM_CONFIG_EDGE_WEIGHT_MEMBER_OF,    CBM_DEFAULT_EDGE_WEIGHTS.member_rank_factor);
+
+    int max_iter = cbm_config_get_int(cfg, CBM_CONFIG_PAGERANK_MAX_ITER, CBM_PAGERANK_MAX_ITER);
+    double damping = cbm_config_get_double(cfg, CBM_CONFIG_PAGERANK_DAMPING, CBM_PAGERANK_DAMPING);
+    double epsilon = cbm_config_get_double(cfg, CBM_CONFIG_PAGERANK_EPSILON, CBM_PAGERANK_EPSILON);
+
+    cbm_rank_scope_t scope = rank_scope_from_config(cfg);
+
+    return cbm_pagerank_compute(store, project,
+        damping, epsilon,
+        max_iter, &w, scope);
+}
+
+static bool pagerank_view_has_status(cbm_store_t *store, const char *project, const char *view,
+                                     const char *status) {
+    cbm_derived_view_state_t state = {0};
+    bool matches = false;
+    if (cbm_store_get_derived_view_state(store, project, view, &state) == CBM_STORE_OK) {
+        matches = state.status && strcmp(state.status, status) == 0;
+    }
+    cbm_store_derived_view_state_free_fields(&state);
+    return matches;
+}
+
+static bool pagerank_view_complete(cbm_store_t *store, const char *project, const char *view) {
+    return pagerank_view_has_status(store, project, view, CBM_STORE_DERIVED_STATUS_COMPLETE);
+}
+
+bool cbm_pagerank_views_complete(cbm_store_t *store, const char *project) {
+    if (!store || !project || !project[0]) {
+        return false;
+    }
+    return pagerank_view_complete(store, project, CBM_STORE_DERIVED_VIEW_PAGERANK) &&
+           pagerank_view_complete(store, project, CBM_STORE_DERIVED_VIEW_LINKRANK) &&
+           pagerank_view_complete(store, project, CBM_STORE_DERIVED_VIEW_NODE_DEGREE);
+}
+
+static bool pagerank_views_stale(cbm_store_t *store, const char *project) {
+    if (!store || !project || !project[0]) {
+        return false;
+    }
+    return pagerank_view_has_status(store, project, CBM_STORE_DERIVED_VIEW_PAGERANK,
+                                    CBM_STORE_DERIVED_STATUS_STALE) &&
+           pagerank_view_has_status(store, project, CBM_STORE_DERIVED_VIEW_LINKRANK,
+                                    CBM_STORE_DERIVED_STATUS_STALE) &&
+           pagerank_view_has_status(store, project, CBM_STORE_DERIVED_VIEW_NODE_DEGREE,
+                                    CBM_STORE_DERIVED_STATUS_STALE);
+}
+
+int cbm_pagerank_refresh_after_publish(cbm_store_t *store, const char *project,
+                                       cbm_config_t *cfg, bool graph_changed,
+                                       int deps_reindexed,
+                                       cbm_rank_refresh_publish_t publish_kind) {
+    if (!store || !project || !project[0]) {
+        return -1;
+    }
+    if (!rank_enabled_from_config(cfg)) {
+        cbm_log_info("pagerank.skip", "project", project, "reason", "disabled");
+        return clear_rank_rows_for_project(store, project);
+    }
+    if (!graph_changed && deps_reindexed <= 0 && cbm_pagerank_views_complete(store, project)) {
+        cbm_log_info("pagerank.skip", "project", project, "reason", "graph_unchanged");
+        return 0;
+    }
+    cbm_rank_refresh_policy_t policy = rank_refresh_policy_from_config(cfg);
+    if (graph_changed && deps_reindexed <= 0 &&
+        rank_refresh_policy_allows_defer(policy, publish_kind) &&
+        pagerank_views_stale(store, project)) {
+        cbm_log_info("pagerank.defer", "project", project, "reason", "incremental_stale_views");
+        return 0;
+    }
+    return cbm_pagerank_compute_with_config(store, project, cfg);
+}
+
+int cbm_pagerank_refresh_if_needed(cbm_store_t *store, const char *project,
+                                   cbm_config_t *cfg, bool graph_changed,
+                                   int deps_reindexed, bool exact_incremental_publish) {
+    return cbm_pagerank_refresh_after_publish(
+        store, project, cfg, graph_changed, deps_reindexed,
+        exact_incremental_publish ? CBM_RANK_REFRESH_PUBLISH_INCREMENTAL_EXACT
+                                  : CBM_RANK_REFRESH_PUBLISH_FULL);
+}
+
+double cbm_pagerank_get(cbm_store_t *store, int64_t node_id) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db) return 0.0;
+    sqlite3_stmt *stmt = NULL;
+    double r = 0.0;
+    if (sqlite3_prepare_v2(db, "SELECT rank FROM pagerank WHERE node_id = ?1",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, node_id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) r = sqlite3_column_double(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    return r;
+}
+
+double cbm_linkrank_get(cbm_store_t *store, int64_t edge_id) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db) return 0.0;
+    sqlite3_stmt *stmt = NULL;
+    double r = 0.0;
+    if (sqlite3_prepare_v2(db, "SELECT rank FROM linkrank WHERE edge_id = ?1",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(stmt, 1, edge_id);
+        if (sqlite3_step(stmt) == SQLITE_ROW) r = sqlite3_column_double(stmt, 0);
+        sqlite3_finalize(stmt);
+    }
+    return r;
+}

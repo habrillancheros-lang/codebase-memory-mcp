@@ -5,12 +5,103 @@
  * Windows: FindFirstFile/FindNextFile, _popen/_pclose, _mkdir, _unlink.
  */
 #include "foundation/constants.h"
+#include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat_fs_internal.h"
 
+#include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define XXH_INLINE_ALL
+#include "xxhash/xxhash.h"
+
+int cbm_file_content_hash(const char *path, char *out, size_t out_sz) {
+    if (!path || !out || out_sz < CBM_FILE_CONTENT_HASH_BUFSZ) {
+        return -1;
+    }
+    out[0] = '\0';
+    FILE *fp = cbm_fopen(path, "rb");
+    if (!fp) {
+        return -1;
+    }
+
+    XXH3_state_t *state = XXH3_createState();
+    if (!state) {
+        fclose(fp);
+        return -1;
+    }
+    if (XXH3_64bits_reset(state) == XXH_ERROR) {
+        XXH3_freeState(state);
+        fclose(fp);
+        return -1;
+    }
+
+    unsigned char buf[CBM_SZ_64K];
+    int rc = 0;
+    for (;;) {
+        size_t n = fread(buf, CBM_ALLOC_ONE, sizeof(buf), fp);
+        if (n > 0 && XXH3_64bits_update(state, buf, n) == XXH_ERROR) {
+            rc = -1;
+            break;
+        }
+        if (n < sizeof(buf)) {
+            if (ferror(fp)) {
+                rc = -1;
+            }
+            break;
+        }
+    }
+    uint64_t hash = XXH3_64bits_digest(state);
+    XXH3_freeState(state);
+    if (fclose(fp) != 0) {
+        rc = -1;
+    }
+    if (rc != 0) {
+        out[0] = '\0';
+        return -1;
+    }
+    int n = snprintf(out, out_sz, "%0*" PRIx64, CBM_FILE_CONTENT_HASH_HEX_LEN, hash);
+    if (n != CBM_FILE_CONTENT_HASH_HEX_LEN) {
+        out[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+static bool cbm_dirent_name_len(const char *name, size_t *out_len) {
+    if (!name) {
+        return false;
+    }
+    const char *end = memchr(name, '\0', CBM_DIRENT_NAME_MAX);
+    if (!end) {
+        return false;
+    }
+    if (out_len) {
+        *out_len = (size_t)(end - name);
+    }
+    return true;
+}
+
+bool cbm_dirent_name_fits(const char *name) {
+    return cbm_dirent_name_len(name, NULL);
+}
+
+bool cbm_file_identity_equal(const cbm_file_identity_t *left, const cbm_file_identity_t *right) {
+    return left && right && left->valid && right->valid && left->volume == right->volume &&
+           left->file == right->file;
+}
+
+static bool cbm_dirent_set_name(cbm_dirent_t *entry, const char *name) {
+    size_t nlen = 0;
+    if (!entry || !cbm_dirent_name_len(name, &nlen)) {
+        return false;
+    }
+    memcpy(entry->name, name, nlen + SKIP_ONE);
+    return true;
+}
 
 #ifdef _WIN32
 
@@ -38,6 +129,36 @@ struct cbm_dir {
     bool first;
     bool done;
 };
+
+bool cbm_file_identity_read(const char *path, cbm_file_identity_t *out) {
+    if (out) {
+        *out = (cbm_file_identity_t){0};
+    }
+    if (!path || !out) {
+        return false;
+    }
+    wchar_t *wpath = cbm_utf8_to_wide(path);
+    if (!wpath) {
+        return false;
+    }
+    HANDLE handle = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(handle, &info) != 0;
+    CloseHandle(handle);
+    if (!ok) {
+        return false;
+    }
+    out->volume = (uint64_t)info.dwVolumeSerialNumber;
+    out->file = ((uint64_t)info.nFileIndexHigh << 32U) | (uint64_t)info.nFileIndexLow;
+    out->valid = true;
+    return true;
+}
 
 cbm_dir_t *cbm_opendir(const char *path) {
     if (!path) {
@@ -86,38 +207,37 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
     if (!d || d->done) {
         return NULL;
     }
-    if (!d->first) {
-        if (!FindNextFileW(d->find_handle, &d->find_data)) {
+
+    for (;;) {
+        if (!d->first) {
+            if (!FindNextFileW(d->find_handle, &d->find_data)) {
+                d->done = true;
+                return NULL;
+            }
+        }
+        d->first = false;
+
+        if (d->find_data.cFileName[0] == L'.' &&
+            (d->find_data.cFileName[1] == L'\0' ||
+             (d->find_data.cFileName[1] == L'.' && d->find_data.cFileName[2] == L'\0'))) {
+            continue;
+        }
+
+        char *u8 = cbm_wide_to_utf8(d->find_data.cFileName);
+        if (!u8) {
             d->done = true;
             return NULL;
         }
-    }
-    d->first = false;
-
-    while (d->find_data.cFileName[0] == L'.' &&
-           (d->find_data.cFileName[1] == L'\0' ||
-            (d->find_data.cFileName[1] == L'.' && d->find_data.cFileName[2] == L'\0'))) {
-        if (!FindNextFileW(d->find_handle, &d->find_data)) {
-            d->done = true;
-            return NULL;
+        bool copied = cbm_dirent_set_name(&d->entry, u8);
+        free(u8);
+        if (!copied) {
+            continue;
         }
-    }
 
-    char *u8 = cbm_wide_to_utf8(d->find_data.cFileName);
-    if (!u8) {
-        d->done = true;
-        return NULL;
+        d->entry.is_dir = (d->find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        d->entry.d_type = 0;
+        return &d->entry;
     }
-    size_t nlen = strlen(u8);
-    if (nlen >= CBM_DIRENT_NAME_MAX) {
-        nlen = CBM_DIRENT_NAME_MAX - SKIP_ONE;
-    }
-    memcpy(d->entry.name, u8, nlen);
-    d->entry.name[nlen] = '\0';
-    free(u8);
-    d->entry.is_dir = (d->find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    d->entry.d_type = 0;
-    return &d->entry;
 }
 
 void cbm_closedir(cbm_dir_t *d) {
@@ -527,6 +647,57 @@ int cbm_rmdir(const char *path) {
     return ret;
 }
 
+int cbm_replace_file_ex(const char *tmp_path, const char *dest_path, int *platform_error) {
+    if (platform_error) {
+        *platform_error = 0;
+    }
+    if (!tmp_path || !dest_path) {
+        if (platform_error) {
+            *platform_error = ERROR_INVALID_PARAMETER;
+        }
+        return CBM_NOT_FOUND;
+    }
+    wchar_t *wtmp = cbm_utf8_to_wide(tmp_path);
+    wchar_t *wdest = cbm_utf8_to_wide(dest_path);
+    if (!wtmp || !wdest) {
+        if (platform_error) {
+            *platform_error = ERROR_NOT_ENOUGH_MEMORY;
+        }
+        free(wtmp);
+        free(wdest);
+        return CBM_NOT_FOUND;
+    }
+    BOOL ok = MoveFileExW(wtmp, wdest, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    DWORD err = ok ? 0 : GetLastError();
+    free(wtmp);
+    free(wdest);
+    if (!ok && platform_error) {
+        *platform_error = (int)err;
+    }
+    return ok ? 0 : CBM_NOT_FOUND;
+}
+
+int cbm_replace_file(const char *tmp_path, const char *dest_path) {
+    return cbm_replace_file_ex(tmp_path, dest_path, NULL);
+}
+
+int cbm_move_file_no_replace(const char *src_path, const char *dest_path) {
+    if (!src_path || !dest_path) {
+        return CBM_NOT_FOUND;
+    }
+    wchar_t *wsrc = cbm_utf8_to_wide(src_path);
+    wchar_t *wdest = cbm_utf8_to_wide(dest_path);
+    if (!wsrc || !wdest) {
+        free(wsrc);
+        free(wdest);
+        return CBM_NOT_FOUND;
+    }
+    BOOL ok = MoveFileW(wsrc, wdest);
+    free(wsrc);
+    free(wdest);
+    return ok ? 0 : CBM_NOT_FOUND;
+}
+
 /* Build a properly-quoted Windows command line from an argv array.
  * Returns a heap-allocated wide string, or NULL on allocation failure.
  * Quoting follows the MSVC CRT convention: arguments containing spaces,
@@ -669,8 +840,26 @@ int cbm_exec_no_shell(const char *const *argv) {
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+
+bool cbm_file_identity_read(const char *path, cbm_file_identity_t *out) {
+    if (out) {
+        *out = (cbm_file_identity_t){0};
+    }
+    if (!path || !out) {
+        return false;
+    }
+    struct stat state;
+    if (stat(path, &state) != 0) {
+        return false;
+    }
+    out->volume = (uint64_t)state.st_dev;
+    out->file = (uint64_t)state.st_ino;
+    out->valid = true;
+    return true;
+}
 #include <unistd.h>
 
 struct cbm_dir {
@@ -707,12 +896,9 @@ cbm_dirent_t *cbm_readdir(cbm_dir_t *d) {
              (de->d_name[SKIP_ONE] == '.' && de->d_name[PAIR_LEN] == '\0'))) {
             continue;
         }
-        size_t nlen = strlen(de->d_name);
-        if (nlen >= CBM_DIRENT_NAME_MAX) {
-            nlen = CBM_DIRENT_NAME_MAX - SKIP_ONE;
+        if (!cbm_dirent_set_name(&d->entry, de->d_name)) {
+            continue;
         }
-        memcpy(d->entry.name, de->d_name, nlen);
-        d->entry.name[nlen] = '\0';
         d->entry.is_dir = (de->d_type == DT_DIR);
         d->entry.d_type = de->d_type;
         return &d->entry;
@@ -829,6 +1015,45 @@ int cbm_rmdir(const char *path) {
     return rmdir(path);
 }
 
+int cbm_replace_file_ex(const char *tmp_path, const char *dest_path, int *platform_error) {
+    if (platform_error) {
+        *platform_error = 0;
+    }
+    if (!tmp_path || !dest_path) {
+        if (platform_error) {
+            *platform_error = EINVAL;
+        }
+        return CBM_NOT_FOUND;
+    }
+    if (rename(tmp_path, dest_path) != 0) {
+        if (platform_error) {
+            *platform_error = errno;
+        }
+        return CBM_NOT_FOUND;
+    }
+    return 0;
+}
+
+int cbm_replace_file(const char *tmp_path, const char *dest_path) {
+    return cbm_replace_file_ex(tmp_path, dest_path, NULL);
+}
+
+int cbm_move_file_no_replace(const char *src_path, const char *dest_path) {
+    if (!src_path || !dest_path) {
+        return CBM_NOT_FOUND;
+    }
+    if (link(src_path, dest_path) != 0) {
+        return CBM_NOT_FOUND;
+    }
+    if (unlink(src_path) != 0) {
+        int saved_errno = errno;
+        (void)unlink(dest_path);
+        errno = saved_errno;
+        return CBM_NOT_FOUND;
+    }
+    return 0;
+}
+
 int cbm_exec_no_shell(const char *const *argv) {
     if (!argv || !argv[0]) {
         return CBM_NOT_FOUND;
@@ -844,10 +1069,21 @@ int cbm_exec_no_shell(const char *const *argv) {
         execvp(argv[0], (char *const *)argv);
         _exit(EXEC_NOT_FOUND);
     }
-    /* Parent: wait for child */
+    /* Parent: wait for child.
+     * WUNTRACED: detect if leaks --atExit (macOS) SIGSTOPs the child during
+     * heap inspection; send SIGCONT so it can proceed to exit. */
     int status = 0;
-    if (waitpid(pid, &status, 0) < 0) {
-        return CBM_NOT_FOUND;
+    for (;;) {
+        if (waitpid(pid, &status, WUNTRACED) < 0) {
+            return CBM_NOT_FOUND;
+        }
+        if (WIFSTOPPED(status)) {
+            /* macOS `leaks --atExit` SIGSTOPs the child during heap inspection;
+             * send SIGCONT so it can proceed to exit, then re-wait. */
+            kill(pid, SIGCONT);
+            continue;
+        }
+        break;
     }
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
@@ -856,6 +1092,83 @@ int cbm_exec_no_shell(const char *const *argv) {
 }
 
 #endif /* _WIN32 */
+
+int cbm_pclose_exit_code(FILE *f) {
+    int status = cbm_pclose(f);
+#ifdef _WIN32
+    return status;
+#else
+    if (status >= 0 && WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    return CBM_NOT_FOUND;
+#endif
+}
+
+static void set_file_error(cbm_atomic_file_error_t *out, const char *stage, int code) {
+    if (out) {
+        out->stage = stage;
+        out->code = code;
+    }
+}
+
+int cbm_write_file_atomic(const char *dest_path, const void *data, size_t len,
+                          cbm_atomic_file_error_t *out_err) {
+    set_file_error(out_err, NULL, 0);
+    if (!dest_path || (!data && len > 0)) {
+        set_file_error(out_err, "invalid_argument", EINVAL);
+        return CBM_NOT_FOUND;
+    }
+
+    char tmp_path[CBM_PATH_MAX];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.XXXXXX", dest_path);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        set_file_error(out_err, "path_too_long", 0);
+        return CBM_NOT_FOUND;
+    }
+
+    int fd = cbm_mkstemp_s(tmp_path, sizeof(tmp_path));
+    if (fd < 0) {
+        set_file_error(out_err, "open_temp", errno);
+        return CBM_NOT_FOUND;
+    }
+
+#ifdef _WIN32
+    FILE *fp = _fdopen(fd, "wb");
+#else
+    FILE *fp = fdopen(fd, "wb");
+#endif
+    if (!fp) {
+        int code = errno;
+        cbm_close_fd(fd);
+        cbm_unlink(tmp_path);
+        set_file_error(out_err, "open_temp", code);
+        return CBM_NOT_FOUND;
+    }
+
+    if (len > 0 && fwrite(data, 1, len, fp) != len) {
+        int code = ferror(fp) ? errno : 0;
+        (void)fclose(fp);
+        cbm_unlink(tmp_path);
+        set_file_error(out_err, "write_temp", code);
+        return CBM_NOT_FOUND;
+    }
+
+    if (fclose(fp) != 0) {
+        int code = errno;
+        cbm_unlink(tmp_path);
+        set_file_error(out_err, "close_temp", code);
+        return CBM_NOT_FOUND;
+    }
+
+    int replace_error = 0;
+    if (cbm_replace_file_ex(tmp_path, dest_path, &replace_error) != 0) {
+        cbm_unlink(tmp_path);
+        set_file_error(out_err, "rename_temp", replace_error);
+        return CBM_NOT_FOUND;
+    }
+    return 0;
+}
 
 /* Canonicalize an EXISTING path (collapse `..`, resolve links/junctions):
  * realpath on POSIX; a final path queried from an opened handle on Windows.
@@ -881,6 +1194,9 @@ int cbm_canonical_path(const char *path, char *out, size_t out_sz) {
     if (handle == INVALID_HANDLE_VALUE) {
         return 0;
     }
+    /* Handle-based final path resolves junctions and symlinks, which a purely
+     * lexical GetFullPathNameW would let escape an allowed-root check, and the
+     * queried length removes the fixed wide-buffer ceiling. */
     DWORD needed =
         GetFinalPathNameByHandleW(handle, NULL, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
     if (needed == 0 || needed == MAXDWORD || (size_t)needed > SIZE_MAX / sizeof(wchar_t) - 1) {
@@ -963,7 +1279,7 @@ int cbm_remove_db_sidecars(const char *db_path) {
     if (!db_path || !db_path[0]) {
         return CBM_NOT_FOUND;
     }
-    enum { SIDECAR_PATH_MAX = 4096 };
+    enum { SIDECAR_PATH_MAX = CBM_SZ_4K };
     char side[SIDECAR_PATH_MAX];
     /* Validate the longest suffix before unlinking anything. Otherwise a
      * near-limit path can remove -wal/-shm, silently skip a truncated
